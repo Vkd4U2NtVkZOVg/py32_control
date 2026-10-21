@@ -17,6 +17,9 @@ class Device(probe.Tres):
         self.done = self.error = self.retries = 0
         self.fail_save = False
         self.busy = False
+        # Fake 96-bit device ID: words 0x00112233 / 0x44556677 / 0x8899AABB.
+        self.uid = bytes.fromhex('00112233445566778899AABB')
+        self.version = 5
 
     def write_i2c_block_data(self, addr, reg, data):
         self.writes.append((reg, data[:]))
@@ -48,7 +51,10 @@ class Device(probe.Tres):
 
     def read_reg(self, reg, n=1):
         values = {0x10: 2 | (0x20 if self.busy else 0) | (0x80 if self.error else 0),
-                  0x11: self.retries, 0x13: self.error, 0x14: 4, 0x15: self.done}
+                  0x11: self.retries, 0x13: self.error, 0x14: self.version,
+                  0x15: self.done}
+        for off, b in enumerate(self.uid):
+            values[probe.TRES_REG_UID + off] = b
         for i, val in enumerate(self.ram):
             for j, byte in enumerate(val.to_bytes(4, 'big')):
                 values[probe.TRES_REG_NV_BASE + i * 4 + j] = byte
@@ -82,6 +88,25 @@ class ProbeTests(unittest.TestCase):
         dev = Device()
         out = run_main(dev)
         self.assertIn("DEW=+18.8 C", out)
+
+    def test_uid_window_is_read_and_formatted(self):
+        dev = Device()
+        out = run_main(dev)
+        self.assertIn("00112233-44556677-8899AABB", out)
+
+    def test_masked_uid_warns_about_readout_protection(self):
+        # All-zero / all-FF is what a protected info block returns; the probe
+        # must flag it instead of presenting it as a real device ID.
+        for filler in (0x00, 0xFF):
+            dev = Device()
+            dev.uid = bytes([filler]) * probe.TRES_REG_UID_LEN
+            self.assertIn("read-out protection", run_main(dev))
+
+    def test_version_mismatch_aborts(self):
+        dev = Device()
+        dev.version = 4
+        with self.assertRaises(SystemExit):
+            run_main(dev)
 
     def test_explicit_command_test(self):
         dev = Device()

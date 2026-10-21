@@ -15,10 +15,13 @@ Registers:
   0x00 CMD          W 3-byte command mailbox ([0xA5][cmd][param]) - see
                     tres_i2c_probe.py, not used here.
   0x10 STATUS       R   0x11 RETRIES R   0x12 PINS R
-  0x13 LASTERR      R   0x14 VERSION R (0x04)
+  0x13 LASTERR      R   0x14 VERSION R (0x05)
   0x20 SDM845_TEMP  RW 4-byte window: SDM845 temperature as int32
                     milli-degrees Celsius, MSB first (big endian). The value
                     publishes atomically once all 4 bytes have landed.
+  0x24 UID          R  12-byte read-only window: PY32 96-bit unique device
+                    ID, three 32-bit words big-endian (word0 = UID[31:0]).
+                    Factory constant; there is no write/commit protocol.
 
 Usage:
   python3 tres_i2c_getset.py get 0x10 5          # i2cget-style block read
@@ -45,7 +48,7 @@ TRES_REG_VERSION = 0x14
 TRES_REG_SDM845_TEMP = 0x20
 TRES_REG_SDM845_TEMP_LEN = 4
 
-TRES_IF_VERSION = 0x04
+TRES_IF_VERSION = 0x05
 
 # milli-degree Celsius values exercised by the "test" subcommand: negative
 # (two's complement over the bus), zero, and positive extremes.

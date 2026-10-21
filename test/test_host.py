@@ -49,6 +49,22 @@ class HostTests(unittest.TestCase):
         run(dev, ['temp', '-5500'])
         self.assertEqual(bytes(dev.temp), b'\xff\xff\xea\x84')
 
+    def test_uid_action_is_read_only(self):
+        dev = HostDevice()
+        out = io.StringIO()
+        with patch.object(host, 'Tres', return_value=dev), \
+                contextlib.redirect_stdout(out):
+            host.main(['uid'])
+        self.assertIn('00112233-44556677-8899AABB', out.getvalue())
+        self.assertEqual(dev.writes, [])
+
+    def test_version_mismatch_is_rejected(self):
+        dev = HostDevice()
+        dev.version = 4
+        with self.assertRaisesRegex(RuntimeError, '0x05'):
+            run(dev, ['status'])
+        self.assertTrue(dev.closed)
+
     def test_backup_restore(self):
         dev = HostDevice()
         with tempfile.TemporaryDirectory() as tmp:

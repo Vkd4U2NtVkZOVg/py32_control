@@ -33,6 +33,14 @@
  *                    staging leftovers with fresh bytes). Readers use
  *                    TRES_I2C_Slave_GetSdm845Temp*(). Expires after 5000 ms;
  *                    host should publish at least once per second.
+ *   0x24 UID      R  96-bit PY32 unique device ID, 12 bytes big-endian:
+ *                    0x24..0x27 = UID[31:0], 0x28..0x2B = UID[63:32],
+ *                    0x2C..0x2F = UID[95:64]. Sourced from UID_BASE
+ *                    (0x1FFF0E00) and cached at init; it is a factory
+ *                    constant, so there is no commit/atomicity protocol and
+ *                    writes are ignored like any other read-only register.
+ *                    Note: with FLASH read-out protection enabled the UID
+ *                    may read back as all 0x00 or all 0xFF on some parts.
  *   0x30 BOOTSTATE R  SDM845 boot FSM state (Sdm845_State_t, sdm845_boot.h)
  *   0x31 BOOTRETRY R  SDM845 boot retry counter (Sdm845_Boot_GetRetries)
  *   0x32 TECFLAGS  R  TEC control alarms (TEC_ALARM_* bitmask, tec_control.h)
@@ -86,6 +94,13 @@ extern "C" {
 #define TRES_REG_SDM845_TEMP      0x20u
 #define TRES_REG_SDM845_TEMP_LEN  4u
 
+/* PY32 unique device ID: 96 bits at 0x24..0x2F, read-only, three 32-bit words
+ * big-endian. Word0 (UID[31:0]) occupies 0x24..0x27, word1 (UID[63:32])
+ * 0x28..0x2B, word2 (UID[95:64]) 0x2C..0x2F. The three words are copied into
+ * RAM at TRES_I2C_Slave_Init() and never change at run time. */
+#define TRES_REG_UID              0x24u
+#define TRES_REG_UID_LEN          12u
+
 /* Machine-state block (0x30..0x35, all read-only, one byte each): the live
  * state/health of every state machine and actuator on the MCU, so the host
  * can diagnose the whole board from one 6-byte burst read at 0x30. */
@@ -138,8 +153,10 @@ extern "C" {
  * arbitration, so an overlap would silently alias two regions. NVM_PARAM_COUNT
  * grows by one per added NvParamTecId_t slot (no other edit needed), which
  * makes this easy to break by accident: fail the build instead. */
-_Static_assert( TRES_REG_SDM845_TEMP + TRES_REG_SDM845_TEMP_LEN <= TRES_REG_BOOTSTATE,
-                "SDM845_TEMP window collides with the machine-state block" );
+_Static_assert( TRES_REG_SDM845_TEMP + TRES_REG_SDM845_TEMP_LEN <= TRES_REG_UID,
+                "UID window overlaps the SDM845 temperature window" );
+_Static_assert( TRES_REG_UID + TRES_REG_UID_LEN <= TRES_REG_BOOTSTATE,
+                "UID window collides with the machine-state block" );
 _Static_assert( TRES_REG_DEWPOINT + 4u <= TRES_REG_NV_BASE,
                 "live sensor block collides with the NVRAM window" );
 _Static_assert( TRES_REG_NV_END <= TRES_REG_CHAL_BASE,

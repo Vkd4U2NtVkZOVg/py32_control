@@ -57,6 +57,12 @@ static volatile uint32_t s_temp_raw;
 static volatile uint8_t  s_temp_valid;
 static volatile uint32_t s_temp_tick;
 
+/* PY32 unique device ID (TRES_REG_UID, 12 bytes big-endian): three words read
+ * from UID_BASE once at init. A factory constant, so serving it per byte
+ * needs no getter, staging buffer or completeness gate - unlike the sensor
+ * block there is nothing that can tear or go stale. */
+static uint32_t s_uid[ 3 ];
+
 /* NVRAM parameter window staging: 4 bytes per slot, big-endian. Bytes land in
  * s_nvBuf indexed by their offset within the slot; the 4th byte commits the
  * assembled value into the NVRAM RAM cache. */
@@ -108,6 +114,16 @@ static uint8_t Reg_Read(uint8_t addr)
          ( addr < ( TRES_REG_SDM845_TEMP + TRES_REG_SDM845_TEMP_LEN ) ) ) {
         uint32_t off = (uint32_t)( addr - TRES_REG_SDM845_TEMP );
         return (uint8_t)( s_temp_raw >> ( 24u - ( 8u * off ) ) );
+    }
+
+    /* PY32 unique device ID window: three words, big-endian (0x24 holds
+     * UID[31:24]). Served from the init-time copy; a word read is a plain
+     * RAM load, so the whole 12-byte burst is stable. */
+    if ( ( addr >= TRES_REG_UID ) &&
+         ( addr < ( TRES_REG_UID + TRES_REG_UID_LEN ) ) ) {
+        uint32_t off  = (uint32_t)( addr - TRES_REG_UID );
+        uint32_t word = s_uid[ off / 4u ];
+        return (uint8_t)( word >> ( 24u - ( 8u * ( off % 4u ) ) ) );
     }
 
     /* Machine-state block: every state machine / actuator, one byte each,
@@ -210,6 +226,11 @@ void TRES_I2C_Slave_Init(void)
     s_wr_cnt    = 0u;
     s_wr_first  = 0u;
     s_wr_ovr    = 0u;
+
+    /* Cache the 96-bit device ID; it never changes for the life of the part. */
+    s_uid[ 0 ]  = LL_GetUID_Word0();
+    s_uid[ 1 ]  = LL_GetUID_Word1();
+    s_uid[ 2 ]  = LL_GetUID_Word2();
 
     NVIC_SetPriority( I2C1_IRQn, 2u );
     NVIC_EnableIRQ( I2C1_IRQn );

@@ -1,5 +1,31 @@
 # Mix3_TRES_2 Firmware 当前工作日志（精简版）
 
+## 2026-10-22：接口 v5 新增 PY32 UID 只读窗口（0x24..0x2F）
+
+### 背景
+
+- 主机需要读取 MCU 唯一标识用于板卡区分/产线记录，原接口无此窗口（0x24..0x2F 为未分配地址，读回 0）。
+
+### 改动
+
+- `tres_i2c_slave.h`：新增 `TRES_REG_UID = 0x24` / `TRES_REG_UID_LEN = 12`，占 SDM845_TEMP（0x20..0x23）与 BOOTSTATE（0x30）之间恰好 12 字节的空洞；补两条 `_Static_assert`，防止与温度窗口或机器状态块重叠。
+- `tres_i2c_slave.c`：`TRES_I2C_Slave_Init()` 用 `LL_GetUID_Word0/1/2()`（UID_BASE = 0x1FFF0E00）读一次并缓存到 `s_uid[3]`；`Reg_Read()` 新增窗口分支，按大端逐字节返回。UID 为出厂常量，无需完整性/提交协议；写 0x24..0x2F 被既有只读分支丢弃。
+- `tres_cmd.h`：`TRES_IF_VERSION` 0x04 → 0x05；修正文件头寄存器表漂移（`0x40..0xCF` → 实际 `0x44..0xD7`），并补 0x20/0x24/0x30..0x43 三行。
+- 主机工具：`tres_i2c_probe.py` 增 `[1b]` UID 读取与 `fmt_uid()`，UID 全 0x00/0xFF 时提示读保护；`tres_host.py` 增 `uid` 子命令、版本校验升 5、备份 `interface` 升 5；`tres_i2c_getset.py` 版本常量升 5。
+- 文档：`HOST_README.md` 标题与 VERSION 要求改 0x05，补 `uid` 用法与读保护说明。
+
+### 验证
+
+- Python unittest（`test_probe` + `test_host`）33 项通过；新增 UID 格式化、全 0/全 FF 告警、版本不匹配中止、host `uid` 只读 4 项。
+- `run_boundary_tests.py` 的 `sensor_snapshot` 用例补 `s_uid` 定义与大端断言，`TRES_IF_VERSION` 升 5。
+- `arm-none-eabi-gcc -fsyntax-only`（PY32F030x8、cortex-m0plus）编译 `tres_i2c_slave.c` 在 `TRES_AES_ENABLE` 0/1 两种配置下通过；生成的 `sensor_snapshot` 测试翻译单元同样通过；仅有厂商头文件 `-Wextra` 既有警告。
+- 本机无 host C 编译器（无 MSVC/zig），边界测试未实际链接执行；未做完整固件链接与上板验证。
+
+### 待台架确认
+
+- 用调试器直接 dump `0x1FFF0E00` 的 12 字节，与 I2C 读回值比对；若读回全 0x00/0xFF，检查选项字节的读保护设置。
+- UID 是标识符不是密钥，不能替代 `aes.c` 的 challenge-response device key。
+
 ## 2026-10-18：修复增量审核 6 项（露点 / PID 播种 / DAC 标定 / I2C 快照 / reset-mcu）
 
 ### 背景

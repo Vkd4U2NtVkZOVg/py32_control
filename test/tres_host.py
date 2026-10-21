@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux host CLI for TRES protocol v4. Default operation is read-only status."""
+"""Linux host CLI for TRES protocol v5. Default operation is read-only status."""
 import argparse
 import json
 from pathlib import Path
@@ -9,8 +9,8 @@ import time
 
 from tres_i2c_probe import (Tres, NV_PARAMS, NV_RANGES, NV_SIGNED_SLOTS,
                             nv_raw_to_signed, nv_slot_index, nv_value_to_raw,
-                            fmt_status, fmt_pins, TEC_FLAG_NAMES, TRES_ERR_NAMES,
-                            SDM845_STATE_NAMES)
+                            fmt_status, fmt_pins, fmt_uid, TEC_FLAG_NAMES,
+                            TRES_ERR_NAMES, SDM845_STATE_NAMES)
 
 
 
@@ -21,8 +21,8 @@ def fmt_tec_alarms(alarms):
 
 def check_version(device):
     version = device.read_reg(0x14)[0]
-    if version != 4:
-        raise RuntimeError('requires firmware interface 0x04; got 0x%02x' % version)
+    if version != 5:
+        raise RuntimeError('requires firmware interface 0x05; got 0x%02x' % version)
 
 
 def read_params(device):
@@ -62,7 +62,7 @@ def publish_temperature(device, source, interval, once=False):
 
 def load_backup(path):
     data = json.loads(Path(path).read_text(encoding='utf-8'))
-    if not isinstance(data, dict) or data.get('format') != 'tres-params-v1' or data.get('interface') != 4:
+    if not isinstance(data, dict) or data.get('format') != 'tres-params-v1' or data.get('interface') != 5:
         raise ValueError('unsupported backup format/interface')
     values = data.get('raw')
     if not isinstance(values, list) or len(values) != len(NV_PARAMS):
@@ -79,6 +79,7 @@ def parser():
     sub = p.add_subparsers(dest='action')
     sub.add_parser('status', help='read current state and diagnostics')
     sub.add_parser('params', help='read all parameter slots')
+    sub.add_parser('uid', help='read the PY32 96-bit unique device ID')
     backup = sub.add_parser('backup', help='export RAM parameter table as JSON')
     backup.add_argument('file')
     restore = sub.add_parser('restore', help='restore table to RAM; optional FLASH save')
@@ -149,6 +150,10 @@ def main(argv=None):
                 tec_alarms=fmt_tec_alarms(alarms), tec_alarms_raw=alarms,
                 tec_percent=tec, fan_rpm=fan_rpm, cold_mC=cold_mc,
                 hot_mC=hot_mc, dew_mC=dew_mc), indent=2))
+        elif args.action == 'uid':
+            raw = device.read_reg(0x24, 12)
+            print(json.dumps(dict(uid=fmt_uid(raw), bytes=bytes(raw).hex().upper()),
+                             indent=2))
         elif args.action == 'params':
             for i, raw in enumerate(read_params(device)):
                 name, unit, scale = NV_PARAMS[i]
@@ -157,7 +162,7 @@ def main(argv=None):
                 value = nv_raw_to_signed(raw) if name in NV_SIGNED_SLOTS else raw
                 print('%2d %-20s raw=%10d value=%s %s' % (i, name, raw, value * scale, unit))
         elif args.action == 'backup':
-            data = dict(format='tres-params-v1', interface=4, raw=read_params(device))
+            data = dict(format='tres-params-v1', interface=5, raw=read_params(device))
             # Do not silently replace an earlier calibration backup.
             with Path(args.file).open('x', encoding='utf-8') as f:
                 json.dump(data, f, indent=2)

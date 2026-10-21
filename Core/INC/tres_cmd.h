@@ -21,7 +21,10 @@
  *     0x14 VERSION  : interface version
  *     0x15 COMPLETED: executed command count, modulo 256
  *     0x16 RX_OVERRUN: detected receive gaps, modulo 256
- *     0x40..0xCF    : NVRAM parameter window (see tres_i2c_slave.h)
+ *     0x20..0x23    : SDM845 temperature window (host-written, s32 m°C BE)
+ *     0x24..0x2F    : PY32 unique device ID, 96 bits read-only
+ *     0x30..0x43    : machine state + live sensor block
+ *     0x44..0xD7    : NVRAM parameter window (see tres_i2c_slave.h)
  ******************************************************************************
  */
 #ifndef __TRES_CMD_H__
@@ -56,7 +59,7 @@ typedef enum {
 #define TRES_ERR_FLASH          3u
 #define TRES_ERR_BUSY           4u
 
-#define TRES_IF_VERSION         0x04u   /**< register-file interface version */
+#define TRES_IF_VERSION         0x05u   /**< register-file interface version */
 
 /* Exported functions --------------------------------------------------------*/
 void TRES_Cmd_Init(void);                 /**< create the parser task         */

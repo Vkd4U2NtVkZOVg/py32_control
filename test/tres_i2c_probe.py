@@ -24,9 +24,10 @@ Registers:
   0x11 RETRIES  CMD_REPORT_FAIL counter
   0x12 PINS     control-pin snapshot
   0x13 LASTERR  0 none / 1 illegal / 2 bad magic / 3 FLASH / 4 BUSY
-  0x14 VERSION  0x04
+  0x14 VERSION  0x05
   0x15 COMPLETED  executed commands modulo 256
   0x16 RX_OVERRUN detected UART gaps modulo 256
+  0x24-0x2F UID  PY32 unique device ID, 96 bits read-only (3 words BE)
   0x30-0x35 machine-state block: BOOTSTATE / BOOTRETRY / TECFLAGS /
                                     AHTSTAT / FANDUTY / TECDUTY
   0x36-0x43 live sensors: FANRPM(u16BE) / COLDTEMP(s32BE) / HOTTEMP(s32BE) /
@@ -57,6 +58,8 @@ TRES_REG_RETRIES = 0x11
 TRES_REG_PINS = 0x12
 TRES_REG_LASTERR = 0x13
 TRES_REG_VERSION = 0x14
+TRES_REG_UID = 0x24
+TRES_REG_UID_LEN = 12
 TRES_REG_BOOTSTATE = 0x30
 TRES_REG_BOOTRETRY = 0x31
 TRES_REG_TECFLAGS = 0x32
@@ -322,6 +325,13 @@ def fmt_pins(v):
                    for mask, name in names)
 
 
+def fmt_uid(raw):
+    """Format the 12-byte UID window as word0-word1-word2 (big-endian)."""
+    words = [int.from_bytes(bytes(raw[i * 4:(i + 1) * 4]), "big")
+             for i in range(TRES_REG_UID_LEN // 4)]
+    return "-".join("{:08X}".format(w) for w in words)
+
+
 def main():
     description = """\
 Probe the TRES I2C1 slave register file on the PY32F030 from Linux.
@@ -331,6 +341,7 @@ slave with read-only inspection by default. --commands and the optional
 write modes below mutate device state:
 
   [1] probe:    read 0x10..0x14 (STATUS/RETRIES/PINS/LASTERR/VERSION)
+  [1b] uid:     read 0x24..0x2F (PY32 96-bit unique device ID, read-only)
   [2] status:   read the machine-state block 0x30..0x35
                 (SDM845 boot state, TEC alarms, AHT20 status, fan/TEC duty)
   [3] --commands only: CMD_REPORT_FAIL x2 (changes RETRIES)
@@ -434,7 +445,7 @@ Exit status:
 
 Prerequisites:
   smbus2 (pip3 install smbus2) and /dev/i2c-<bus> readable by the user.
-  The slave must be powered and the VERSION register must read 0x04.
+  The slave must be powered and the VERSION register must read 0x05.
 """
     ap = argparse.ArgumentParser(
         description=description,
@@ -497,10 +508,19 @@ Prerequisites:
     print("    GPIO: PINS=0x{:02X} [{}]".format(pins, fmt_pins(pins)))
     print("    RETRIES={}  LASTERR={}  VERSION=0x{:02X}".format(
         retries, TRES_ERR_NAMES.get(lasterr, "?"), version))
-    if version != 0x04:
+    if version != 0x05:
         sys.exit("    VERSION mismatch - slave not responding as expected")
 
     print("    UART receive gaps: {}".format(t.read_reg(0x16)[0]))
+    print("[1b] PY32 unique device ID: read 0x24..0x2F")
+    uid = t.read_reg(TRES_REG_UID, TRES_REG_UID_LEN)
+    print("    UID={} (96-bit, word0..word2, big-endian)".format(fmt_uid(uid)))
+    if all(b in (0x00, 0xFF) for b in uid):
+        # Factory constant; all-zero/all-ones means the info block is being
+        # masked (FLASH read-out protection) rather than a real device ID.
+        print("    WARNING: UID reads all 0x{:02X} - check FLASH read-out "
+              "protection".format(uid[0]))
+
     print("[2] machine-state block: read 0x30..0x35 (auto-increment)")
     bootstate, bootretry, tecflags, ahtstat, fanduty, tecduty = \
         t.read_reg(TRES_REG_BOOTSTATE, 6)
@@ -741,9 +761,9 @@ Prerequisites:
             except Exception:
                 version = None
                 continue
-            if version == 0x04:
+            if version == 0x05:
                 break
-        if version != 0x04:
+        if version != 0x05:
             sys.exit("    FAIL: MCU not reachable after reset (last VERSION={})"
                      .format("none" if version is None else "0x{:02X}".format(version)))
         print("    after reset: VERSION=0x{:02X}".format(version))

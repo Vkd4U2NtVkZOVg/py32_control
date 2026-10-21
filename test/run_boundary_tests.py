@@ -95,6 +95,9 @@ typedef Handler *qSM_Handler_t;
 #define USART2_TXSRC_CH343 1
 #define GPIOB 0
 #define SOM_BOOTED_Pin 0
+/* The stage-1 check reads the pin through the gpio.h port macro, not the GPIOB
+ * literal; both name the same port, so the stub maps one onto the other. */
+#define SOM_BOOTED_Port GPIOB
 static int stBootSuccess, stPwrPress, stStage2Wait, stStage3Wait,
     stStage4Wait, stStage5Wait, stBootReset, stStrapFail;
 static struct { uint8_t stateId, retryCount; } s_boot;
@@ -219,6 +222,7 @@ int main(void) {
 static uint16_t s_snap_rpm;
 static int32_t s_snap_cold_mc, s_snap_hot_mc, s_snap_dew_mc;
 static volatile uint32_t s_temp_raw;
+static uint32_t s_uid[3];
 static int32_t rpm, cold_mc, hot_mc, dew_mc;
 static uint32_t Fan_Get_LastRPM(void) { return (uint32_t)rpm; }
 static int32_t TecControl_GetColdMilliCelsius(void) { return cold_mc; }
@@ -239,7 +243,7 @@ static uint8_t USART2_DMA_GetOverruns(void) { return 0; }
 /* Not static: nv_params.h (pulled in by tres_i2c_slave.h) declares it with
  * external linkage, and GCC/Clang reject a static definition after that. */
 uint32_t NvParams_Get(uint8_t id) { (void)id; return 0; }
-#define TRES_IF_VERSION 4u
+#define TRES_IF_VERSION 5u
 ''' + function(src, 'Reg_LatchSensorBlock') + function(src, 'Reg_Read') + '''
 static int32_t rd32(uint8_t base)
 {
@@ -258,6 +262,20 @@ int main(void) {
     assert(rd32(TRES_REG_COLDTEMP) == 65530);   /* not the 4 mC splice */
     assert(rd32(TRES_REG_HOTTEMP) == 35000);
     assert(rd32(TRES_REG_DEWPOINT) == INT32_MIN);
+
+    /* UID window: three words, big-endian, served straight from the cache.
+     * The window must end before the machine-state block (the header's static
+     * asserts enforce it; this pins the byte order the host decodes). */
+    s_uid[0] = 0x00112233u; s_uid[1] = 0x44556677u; s_uid[2] = 0x8899AABBu;
+    assert(Reg_Read(TRES_REG_UID) == 0x00);
+    assert(Reg_Read(TRES_REG_UID + 3) == 0x33);
+    assert(Reg_Read(TRES_REG_UID + 4) == 0x44);
+    assert(Reg_Read(TRES_REG_UID + 7) == 0x77);
+    assert(Reg_Read(TRES_REG_UID + 8) == 0x88);
+    assert(Reg_Read(TRES_REG_UID + 11) == 0xBB);
+    assert(TRES_REG_UID + TRES_REG_UID_LEN == TRES_REG_BOOTSTATE);
+    assert(Reg_Read(TRES_REG_VERSION) == TRES_IF_VERSION);
+    assert(TRES_IF_VERSION == 0x05u);
 }
 '''
     src = read('Core/SRC/tres_cmd.c')
@@ -517,7 +535,11 @@ def main(argv=None):
     parser.add_argument('--cc', nargs='+', default=['cc'])
     parser.add_argument("--only")
     args = parser.parse_args(argv)
-    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+    # Build in the system temp dir, not in the repo: the compiler drops its
+    # .obj next to the source, and a killed run used to leave both behind in
+    # the tree root. Nothing here needs a path relative to ROOT - every -I is
+    # absolute.
+    with tempfile.TemporaryDirectory() as tmp:
         for name, code in cases():
             if args.only and name != args.only:
                 continue
