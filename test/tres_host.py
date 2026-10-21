@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux host CLI for TRES protocol v5. Default operation is read-only status."""
+"""Linux host CLI for TRES protocol v6. Default operation is read-only status."""
 import argparse
 import json
 from pathlib import Path
@@ -21,8 +21,8 @@ def fmt_tec_alarms(alarms):
 
 def check_version(device):
     version = device.read_reg(0x14)[0]
-    if version != 5:
-        raise RuntimeError('requires firmware interface 0x05; got 0x%02x' % version)
+    if version != 6:
+        raise RuntimeError('requires firmware interface 0x06; got 0x%02x' % version)
 
 
 def read_params(device):
@@ -40,7 +40,7 @@ def save_verified(device):
 def write_temperature(device, value):
     if not -40000 <= value <= 200000:
         raise ValueError('temperature outside -40000..200000 milli-Celsius')
-    device.bus.write_i2c_block_data(device.addr, 0x20, list(struct.pack('>i', value)))
+    device.write_reg(0x20, list(struct.pack('>i', value)))
     actual = struct.unpack('>i', bytes(device.read_reg(0x20, 4)))[0]
     if actual != value:
         raise RuntimeError('temperature readback mismatch')
@@ -62,7 +62,7 @@ def publish_temperature(device, source, interval, once=False):
 
 def load_backup(path):
     data = json.loads(Path(path).read_text(encoding='utf-8'))
-    if not isinstance(data, dict) or data.get('format') != 'tres-params-v1' or data.get('interface') != 5:
+    if not isinstance(data, dict) or data.get('format') != 'tres-params-v1' or data.get('interface') != 6:
         raise ValueError('unsupported backup format/interface')
     values = data.get('raw')
     if not isinstance(values, list) or len(values) != len(NV_PARAMS):
@@ -162,7 +162,7 @@ def main(argv=None):
                 value = nv_raw_to_signed(raw) if name in NV_SIGNED_SLOTS else raw
                 print('%2d %-20s raw=%10d value=%s %s' % (i, name, raw, value * scale, unit))
         elif args.action == 'backup':
-            data = dict(format='tres-params-v1', interface=5, raw=read_params(device))
+            data = dict(format='tres-params-v1', interface=6, raw=read_params(device))
             # Do not silently replace an earlier calibration backup.
             with Path(args.file).open('x', encoding='utf-8') as f:
                 json.dump(data, f, indent=2)

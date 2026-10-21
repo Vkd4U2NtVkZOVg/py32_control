@@ -19,12 +19,16 @@ class Device(probe.Tres):
         self.busy = False
         # Fake 96-bit device ID: words 0x00112233 / 0x44556677 / 0x8899AABB.
         self.uid = bytes.fromhex('00112233445566778899AABB')
-        self.version = 5
+        self.version = 6
 
     def write_i2c_block_data(self, addr, reg, data):
-        self.writes.append((reg, data[:]))
-        if reg == 0:
-            magic, cmd, _ = data
+        # v6: `reg` is the word-address MSB and data[0] is the LSB; the rest is
+        # the payload. Rebuild the 16-bit address the way the slave does.
+        addr16 = (reg << 8) | (data[0] if data else 0)
+        payload = list(data[1:])
+        self.writes.append((addr16, payload))
+        if addr16 == 0:
+            magic, cmd, _ = payload
             self.error = 0
             if magic != probe.TRES_CMD_MAGIC:
                 self.error = 2
@@ -46,8 +50,8 @@ class Device(probe.Tres):
             if cmd != 7:
                 self.done = (self.done + 1) & 255
         else:
-            self.ram[(reg - probe.TRES_REG_NV_BASE) // 4] = \
-                int.from_bytes(data, 'big')
+            self.ram[(addr16 - probe.TRES_REG_NV_BASE) // 4] = \
+                int.from_bytes(payload, 'big')
 
     def read_reg(self, reg, n=1):
         values = {0x10: 2 | (0x20 if self.busy else 0) | (0x80 if self.error else 0),

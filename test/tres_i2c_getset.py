@@ -66,15 +66,19 @@ class Tres:
         self.addr = addr
 
     def get(self, reg, n=1):
-        """i2cget-style: write regPtr, repeated start, read n bytes."""
-        wr = self._i2c_msg.write(self.addr, struct.pack("B", reg))
+        """i2cget-style: write the 16-bit word address (MSB then LSB),
+        repeated start, read n bytes. v6 protocol."""
+        wr = self._i2c_msg.write(self.addr, struct.pack(">H", reg))
         rd = self._i2c_msg.read(self.addr, n)
         self.bus.i2c_rdwr(wr, rd)
         return list(rd)
 
     def set(self, reg, data):
-        """i2cset-style: write regPtr then the data bytes in one transaction."""
-        self.bus.write_i2c_block_data(self.addr, reg, list(data))
+        """i2cset-style: 16-bit word address then the data bytes, one
+        transaction. smbus block writes take a single command byte, so the
+        address MSB goes there and the LSB rides at the front of the payload."""
+        payload = list(struct.pack(">H", reg)) + list(data)
+        self.bus.write_i2c_block_data(self.addr, payload[0], payload[1:])
 
     def get_temp(self):
         """Read the 4-byte window and assemble it (big endian, signed)."""

@@ -53,8 +53,10 @@ int main(int argc, char **argv)
     TecControl_Cb(NULL);
     assert(reset_measure == -30000.0f);
     /* The NVRAM base airflow must be published as the fan's duty floor on
-     * every parameter load (boot and live reload alike). */
-    assert(fan_min_duty == 30);
+     * every parameter load (boot and live reload alike). Follow the default
+     * rather than pinning it: retuning NV_TEC_FAN_DUTY_BASE must not turn this
+     * red, only a load path that stops publishing it should. */
+    assert(fan_min_duty == (uint8_t)s_defaults[NV_TEC_FAN_DUTY_BASE]);
     adc_code = 4000;
     assert(Studio_ADC1_ReadCurrentMilliamp(&ma) == 1);
     assert(ma == 3516);   /* ADC=4000, NVRAM divider 1:2 (div-calibration fix) */
@@ -148,9 +150,11 @@ int main(int argc, char **argv)
     s_p.hot_fb_gain_q16 = UINT32_MAX; s_p.hot_fb_max_millic = 200000;
     TecControl_Cb(NULL);
     /* The foldback adds the clamped lift to the DYNAMIC base target, so the
-     * expected value follows s_p.target_base_millic (= 45000), not a fixed
-     * constant: base + hot_fb_max = 45000 + 200000 = 245000. */
-    assert(target_mc == 245000);
+     * expected value follows s_p.target_base_millic, not a fixed constant:
+     * base + hot_fb_max. This comment always said so; the assert below used a
+     * literal (245000 = 45000 + 200000) and only passed while the default
+     * happened to be 45 C. */
+    assert(target_mc == s_p.target_base_millic + s_p.hot_fb_max_millic);
     /* Entering the hold from high power keeps driving (no min-duty clamp). */
     reset_fixture(); demand = 80;
     for (int i = 0; i < 30; ++i) TecControl_Cb(NULL);
@@ -419,19 +423,23 @@ int main(int argc, char **argv)
 
     /* The hot-side foldback lift is applied AFTER the offset, so no target
      * offset can cancel the heatsink derating. hot 85000 is 5 C above the
-     * 80000 knee; gain 2.0 -> lift 10000, which must survive in full. */
+     * 80000 knee; gain 2.0 -> lift 10000, which must survive in full. The
+     * expectations are written against s_p.target_base_millic so a retuned
+     * base default moves them along instead of failing the test. */
     reset_fixture(); cold = 30000; dew = 10000; hot = 85000;
     s_p.target_offset_millic = 0;
     for (int i = 0; i < 3; ++i) TecControl_Cb(NULL);
-    assert((s_alarm & TEC_ALARM_HOT_WARNING) && target_mc == 55000);
+    assert((s_alarm & TEC_ALARM_HOT_WARNING) &&
+           target_mc == s_p.target_base_millic + 10000);
     s_p.target_offset_millic = -TEC_TARGET_OFFSET_MAX_MILLIC;
     for (int i = 0; i < 3; ++i) TecControl_Cb(NULL);
-    assert((s_alarm & TEC_ALARM_HOT_WARNING) && target_mc == 35000);
+    assert((s_alarm & TEC_ALARM_HOT_WARNING) &&
+           target_mc == s_p.target_base_millic + 10000 - TEC_TARGET_OFFSET_MAX_MILLIC);
     /* Undo the offset again: the lift is still exactly the full 10000, i.e.
      * nothing was absorbed while the offset was active. */
     s_p.target_offset_millic = 0;
     for (int i = 0; i < 3; ++i) TecControl_Cb(NULL);
-    assert(target_mc == 55000);
+    assert(target_mc == s_p.target_base_millic + 10000);
 
     /* Range gate: +/-20 C is the accepted window; anything outside falls back
      * to the 0 default, so a corrupt/misscaled slot cannot move the target

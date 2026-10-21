@@ -30,8 +30,9 @@
 #define CMD_WRITE_LEN   3u      /* [magic][cmd][param]                        */
 
 /* Private variables ---------------------------------------------------------*/
-static volatile uint8_t s_regPtr;    /* register pointer, auto-increments    */
-static uint8_t  s_expectPtr;         /* 1: next RX byte is the register ptr  */
+static volatile uint16_t s_regPtr;   /* 16-bit word address, auto-increments  */
+static uint8_t  s_expectPtr;         /* 1: next RX byte is ADDR_MSB,
+                                        2: next is ADDR_LSB, 0: data          */
 static uint8_t  s_tx;                /* 1: serving a master read (TRA)       */
 static uint8_t  s_cmdIdx;
 static uint8_t  s_cmdBuf[ CMD_WRITE_LEN ];
@@ -76,7 +77,7 @@ static uint8_t  s_chalBuf[ TRES_REG_CHAL_LEN ];
 #endif
 
 /* Private function prototypes -----------------------------------------------*/
-static uint8_t Reg_Read(uint8_t addr);
+static uint8_t Reg_Read(uint16_t addr);
 
 /* Live sensor block snapshot (TRES_REG_FANRPM..TRES_REG_DEWPOINT+3).
  *
@@ -107,7 +108,7 @@ static void Reg_LatchSensorBlock( void )
 /*============================================================================*/
 /* Register file: host-visible values, composed live                         */
 /*============================================================================*/
-static uint8_t Reg_Read(uint8_t addr)
+static uint8_t Reg_Read(uint16_t addr)
 {
     /* SDM845 temperature window: big-endian byte order (0x20 = MSB). */
     if ( ( addr >= TRES_REG_SDM845_TEMP ) &&
@@ -304,11 +305,21 @@ void I2C1_IRQHandler(void)
 
         if ( s_tx == 0u ) {
             if ( s_expectPtr != 0u ) {
-                s_regPtr    = b;
-                s_expectPtr = 0u;
-                s_cmdIdx    = 0u;
-                s_wr_cnt    = 0u;   /* every write transaction starts here */
-                s_wr_ovr    = 0u;
+                /* 16-bit word address, MSB first (AT24C1024 style). The
+                 * transaction context is reset only once BOTH bytes are in:
+                 * the MSB alone is not an address yet, and a STOP between the
+                 * two leaves s_expectPtr = 1 so the next byte is read as an
+                 * MSB again rather than silently becoming an LSB. */
+                if ( s_expectPtr == 1u ) {
+                    s_regPtr    = (uint16_t)( (uint16_t)b << 8 );
+                    s_expectPtr = 2u;
+                } else {
+                    s_regPtr    = (uint16_t)( s_regPtr | (uint16_t)b );
+                    s_expectPtr = 0u;
+                    s_cmdIdx    = 0u;
+                    s_wr_cnt    = 0u;   /* every write transaction starts here */
+                    s_wr_ovr    = 0u;
+                }
             } else if ( s_regPtr == TRES_REG_CMD ) {
                 if ( s_cmdIdx < CMD_WRITE_LEN ) {
                     s_cmdBuf[ s_cmdIdx ] = b;

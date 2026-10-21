@@ -278,6 +278,174 @@ int main(void) {
     assert(TRES_IF_VERSION == 0x05u);
 }
 '''
+    # UID window, end to end: the init-time cache path (LL_GetUID_Word* ->
+    # s_uid), the byte order the host decodes, and the read-only guarantee on
+    # the write path. The case above pins Reg_Read's byte order against a
+    # hand-filled s_uid; this one starts from the HAL getters instead, so a
+    # swapped Word0/Word2 or a dropped assignment fails here.
+    #
+    # CMD_WRITE_LEN is private to tres_i2c_slave.c, so it is lifted out of the
+    # source rather than duplicated - the buffer size in the stub then follows
+    # production if the command frame ever changes.
+    cmd_len = re.search(r'^#define\s+CMD_WRITE_LEN\s+(\S+)', src, re.M).group(1)
+    yield 'uid_window', COMMON + '#include "tres_i2c_slave.h"\n#include "tres_cmd.h"\n' + '''
+#define CMD_WRITE_LEN ''' + cmd_len + '''
+/* --- fake I2C peripheral: only the three registers the ISR touches ------- */
+typedef struct { volatile uint32_t SR1, SR2, DR; } I2C_Fake_t;
+static I2C_Fake_t s_i2c;
+#define I2C1          (&s_i2c)
+#define I2C1_IRQn     0
+#define I2C_SR1_RXNE  (1u << 0)
+#define I2C_SR1_ADDR  (1u << 1)
+#define I2C_SR1_STOPF (1u << 4)
+#define I2C_SR1_TXE   (1u << 7)
+#define I2C_SR1_BERR  (1u << 8)
+#define I2C_SR1_ARLO  (1u << 9)
+#define I2C_SR1_AF    (1u << 10)
+#define I2C_SR1_OVR   (1u << 11)
+#define I2C_SR2_TRA   (1u << 2)
+static uint8_t s_master_byte;      /* the byte the fake master is sending    */
+static uint8_t LL_I2C_ReceiveData8(void *p) { (void)p; return s_master_byte; }
+static void LL_I2C_TransmitData8(void *p, uint8_t b) { (void)p; (void)b; }
+static void LL_I2C_ClearFlag_BERR(void *p) { (void)p; }
+static void LL_I2C_ClearFlag_ARLO(void *p) { (void)p; }
+static void LL_I2C_ClearFlag_OVR(void *p)  { (void)p; }
+static void LL_I2C_ClearFlag_STOP(void *p) { (void)p; }
+static void LL_I2C_ClearFlag_AF(void *p)   { (void)p; }
+static void LL_I2C_EnableIT_EVT(void *p) { (void)p; }
+static void LL_I2C_EnableIT_BUF(void *p) { (void)p; }
+static void LL_I2C_EnableIT_ERR(void *p) { (void)p; }
+static void LL_I2C_Enable(void *p) { (void)p; }
+static void NVIC_SetPriority(int irq, uint32_t pri) { (void)irq; (void)pri; }
+static void NVIC_EnableIRQ(int irq) { (void)irq; }
+
+/* --- the file's own statics, same names and types ------------------------ */
+static volatile uint16_t s_regPtr;      /* 16-bit word address              */
+static uint8_t  s_expectPtr;            /* 1 = MSB next, 2 = LSB next, 0 = data */
+static uint8_t  s_tx;
+static uint8_t  s_cmdIdx;
+static uint8_t  s_cmdBuf[ CMD_WRITE_LEN ];
+static uint8_t  s_wr_cnt;
+static uint8_t  s_wr_first;
+static uint8_t  s_wr_ovr;
+static uint8_t  s_tempBuf[ TRES_REG_SDM845_TEMP_LEN ];
+static uint8_t  s_nvBuf[ TRES_REG_NV_LEN ];
+static volatile uint32_t s_temp_raw;
+static volatile uint8_t  s_temp_valid;
+static volatile uint32_t s_temp_tick;
+static uint32_t s_uid[ 3 ];
+
+/* --- live-state getters Reg_Read composes from --------------------------- */
+static uint16_t s_snap_rpm;
+static int32_t s_snap_cold_mc, s_snap_hot_mc, s_snap_dew_mc;
+static int32_t rpm, cold_mc, hot_mc, dew_mc;
+static uint32_t Fan_Get_LastRPM(void) { return (uint32_t)rpm; }
+static int32_t TecControl_GetColdMilliCelsius(void) { return cold_mc; }
+static int32_t TecControl_GetHotMilliCelsius(void) { return hot_mc; }
+static int32_t AHT20_Get_LastDewPointMilliCelsius(void) { return dew_mc; }
+static uint8_t Sdm845_Boot_GetState(void) { return 0; }
+static uint8_t Sdm845_Boot_GetRetries(void) { return 0; }
+static uint8_t TecControl_GetAlarm(void) { return 0; }
+static int AHT20_Get_LastStatus(void) { return 0; }
+static uint8_t Fan_GetDutyPercent(void) { return 0; }
+static uint8_t TecControl_GetDacPercent(void) { return 0; }
+static uint8_t TRES_Cmd_StatusByte(void) { return 0; }
+static uint8_t TRES_Cmd_Retries(void) { return 0; }
+static uint8_t TRES_Seq_GetPinsSnapshot(void) { return 0; }
+static uint8_t TRES_Cmd_LastErr(void) { return 0; }
+static uint8_t TRES_Cmd_Completed(void) { return 0; }
+static uint8_t USART2_DMA_GetOverruns(void) { return 0; }
+uint32_t NvParams_Get(uint8_t id) { (void)id; return 0; }
+
+/* --- ISR call-outs ------------------------------------------------------- */
+static uint8_t  s_posted_cmd, s_posted_param, s_posted_bad_magic, s_nv_set;
+static void TRES_Cmd_PostFromISR(uint8_t cmd, uint8_t param)
+{
+    s_posted_cmd = cmd; s_posted_param = param;
+}
+static void TRES_Cmd_PostBadMagicFromISR(void) { s_posted_bad_magic = 1u; }
+static void NvParams_Set(uint8_t slot, uint32_t v) { (void)slot; (void)v; s_nv_set = 1u; }
+
+/* --- UID source: the three HAL getters ---------------------------------- */
+static uint32_t s_uid_words[ 3 ];
+static uint32_t LL_GetUID_Word0(void) { return s_uid_words[ 0 ]; }
+static uint32_t LL_GetUID_Word1(void) { return s_uid_words[ 1 ]; }
+static uint32_t LL_GetUID_Word2(void) { return s_uid_words[ 2 ]; }
+''' + function(src, 'Reg_LatchSensorBlock') + function(src, 'Reg_Read') \
+    + function(src, 'TRES_I2C_Slave_Init') + function(src, 'I2C1_IRQHandler') + '''
+/* One master write transaction that aims `nbytes` at `reg`, the way the ISR
+ * sees it: ADDR match (write direction) -> 16-bit word address (MSB then LSB)
+ * -> data bytes. */
+static void master_write(uint16_t reg, const uint8_t *data, unsigned nbytes)
+{
+    unsigned i;
+
+    s_i2c.SR2 = 0u;                        /* TRA = 0: master is writing    */
+    s_i2c.SR1 = I2C_SR1_ADDR;
+    I2C1_IRQHandler();
+
+    s_master_byte = (uint8_t)( reg >> 8 );
+    s_i2c.SR1 = I2C_SR1_RXNE;
+    I2C1_IRQHandler();
+
+    s_master_byte = (uint8_t)( reg & 0xFFu );
+    s_i2c.SR1 = I2C_SR1_RXNE;
+    I2C1_IRQHandler();
+
+    for ( i = 0u; i < nbytes; ++i ) {
+        s_master_byte = data[ i ];
+        s_i2c.SR1 = I2C_SR1_RXNE;
+        I2C1_IRQHandler();
+    }
+}
+
+int main(void) {
+    uint8_t junk[ 2 ] = { 0xAAu, 0x55u };
+
+    /* 1. Init copies the three words in order - Word0 is the low address. */
+    s_uid_words[ 0 ] = 0xA1B2C3D4u;
+    s_uid_words[ 1 ] = 0xE5F60718u;
+    s_uid_words[ 2 ] = 0x293A4B5Cu;
+    TRES_I2C_Slave_Init();
+    assert(s_uid[ 0 ] == 0xA1B2C3D4u);
+    assert(s_uid[ 1 ] == 0xE5F60718u);
+    assert(s_uid[ 2 ] == 0x293A4B5Cu);
+    /* A second Init re-reads the same factory constant (nothing to latch). */
+    s_uid_words[ 0 ] = 0x00000000u;
+    TRES_I2C_Slave_Init();
+    assert(s_uid[ 0 ] == 0x00000000u);
+
+    /* 2. The 12-byte window is big-endian, word0 first, and ends exactly on
+     *    the machine-state block. */
+    s_uid_words[ 0 ] = 0xA1B2C3D4u;
+    s_uid_words[ 1 ] = 0xE5F60718u;
+    s_uid_words[ 2 ] = 0x293A4B5Cu;
+    TRES_I2C_Slave_Init();
+    assert(Reg_Read(TRES_REG_UID +  0) == 0xA1u);
+    assert(Reg_Read(TRES_REG_UID +  3) == 0xD4u);
+    assert(Reg_Read(TRES_REG_UID +  4) == 0xE5u);
+    assert(Reg_Read(TRES_REG_UID +  7) == 0x18u);
+    assert(Reg_Read(TRES_REG_UID +  8) == 0x29u);
+    assert(Reg_Read(TRES_REG_UID + 11) == 0x5Cu);
+    assert(Reg_Read(TRES_REG_UID + 12) == Reg_Read(TRES_REG_BOOTSTATE));
+    assert(TRES_REG_UID + TRES_REG_UID_LEN == TRES_REG_BOOTSTATE);
+
+    /* 3. A write aimed at the UID window is ignored: the ID does not change,
+     *    nothing is staged in a window buffer, and no commit gate fires. */
+    master_write(TRES_REG_UID, junk, 2u);
+    assert(Reg_Read(TRES_REG_UID +  0) == 0xA1u);
+    assert(Reg_Read(TRES_REG_UID +  3) == 0xD4u);
+    assert(s_uid[ 0 ] == 0xA1B2C3D4u);
+    assert(s_temp_valid == 0u);
+    assert(s_tempBuf[ 0 ] == 0u && s_tempBuf[ 1 ] == 0u);
+    assert(s_nvBuf[ 0 ] == 0u && s_nvBuf[ 1 ] == 0u);
+    assert(s_nv_set == 0u);
+    /* The pointer does NOT advance past an unhandled address: every byte of
+     * a burst into the UID window is treated the same way (ignored), which
+     * is what "read-only" has to mean for a region with no staging buffer. */
+    assert(s_regPtr == TRES_REG_UID);
+}
+'''
     src = read('Core/SRC/tres_cmd.c')
     src = re.sub(r'^#include.*$', '', src, flags=re.M)
     seq = re.search(r'typedef enum\s*\{.*?\}\s*\w+;', read('Core/INC/tres_seq.h'), re.S)[0]

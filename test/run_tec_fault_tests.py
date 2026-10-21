@@ -96,7 +96,9 @@ uint32_t NvParams_GetCacheGeneration(void) { return nv_cache_gen; }
 '''
 source = prefix + defaults + nv_stubs + adc + control
 source += (root/'test/tec_fault_harness.c').read_text(encoding='utf-8')
-with tempfile.TemporaryDirectory(dir=root) as directory:
+# System temp, not the repo: the compiler writes its .obj beside the source,
+# and a killed run used to leave both in the tree root.
+with tempfile.TemporaryDirectory() as directory:
     source_path = Path(directory)/'tec_fault_test.c'
     source_path.write_text(source, encoding='utf-8')
     for mode in (None, 0, 1):

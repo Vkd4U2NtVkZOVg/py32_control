@@ -13,18 +13,24 @@
   * counter, which the host reads back through the register file (this is the
   * "count, do not react" behavior of the state diagram).
   *
-  * Host register values exposed to the I2C layer:
- *     0x10 STATUS   : bit[3:0]=state, 4=host_ready, 5=cmd_busy, 7=last_cmd_rejected
- *     0x11 RETRIES  : CMD_REPORT_FAIL counter
- *     0x12 PINS     : live control-pin snapshot
- *     0x13 LASTERR  : detail code of the last rejected command
- *     0x14 VERSION  : interface version
- *     0x15 COMPLETED: executed command count, modulo 256
- *     0x16 RX_OVERRUN: detected receive gaps, modulo 256
- *     0x20..0x23    : SDM845 temperature window (host-written, s32 m°C BE)
- *     0x24..0x2F    : PY32 unique device ID, 96 bits read-only
- *     0x30..0x43    : machine state + live sensor block
- *     0x44..0xD7    : NVRAM parameter window (see tres_i2c_slave.h)
+  * Host register values exposed to the I2C layer. The word address is 16 bits
+ * (MSB then LSB on the wire, AT24C1024 style); the low 256 bytes keep the
+ * original map, so every address below is the old 8-bit one with 0x00 in
+ * front:
+ *     0x0010 STATUS   : bit[3:0]=state, 4=host_ready, 5=cmd_busy, 7=last_cmd_rejected
+ *     0x0011 RETRIES  : CMD_REPORT_FAIL counter
+ *     0x0012 PINS     : live control-pin snapshot
+ *     0x0013 LASTERR  : detail code of the last rejected command
+ *     0x0014 VERSION  : interface version
+ *     0x0015 COMPLETED: executed command count, modulo 256
+ *     0x0016 RX_OVERRUN: detected receive gaps, modulo 256
+ *     0x0020..0x0023 : SDM845 temperature window (host-written, s32 m°C BE)
+ *     0x0024..0x002F : PY32 unique device ID, 96 bits read-only
+ *     0x0030..0x0043 : machine state + live sensor block
+ *     0x00D8..0x00F7 : AES challenge/response (when TRES_AES_ENABLE)
+ *     0x0100..0xFFFF : NVRAM parameter window, 4 bytes per slot
+ *                      (see tres_i2c_slave.h; the table moved out of the
+ *                       8-bit map so its size is no longer address-bound)
  ******************************************************************************
  */
 #ifndef __TRES_CMD_H__
@@ -59,7 +65,13 @@ typedef enum {
 #define TRES_ERR_FLASH          3u
 #define TRES_ERR_BUSY           4u
 
-#define TRES_IF_VERSION         0x05u   /**< register-file interface version */
+#define TRES_IF_VERSION         0x06u   /**< register-file interface version:
+                                             v6 = 16-bit word address (MSB+LSB
+                                             on the wire) and the parameter
+                                             table moved to 0x0100. A v5 host
+                                             sends one address byte and would
+                                             be read as MSB-only - it must be
+                                             rejected, not tolerated.        */
 
 /* Exported functions --------------------------------------------------------*/
 void TRES_Cmd_Init(void);                 /**< create the parser task         */

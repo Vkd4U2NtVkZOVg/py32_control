@@ -36,7 +36,9 @@ source = test.replace('#include "fan_impl.inc"', fan)
 source = ('/* injected from Core/INC/fan.h by run_fan_ramp_test.py */\n'
           '#define FAN_RAMP_MAX_PCT_PER_S (%su)\n' % ramp_rate) + source
 
-with tempfile.TemporaryDirectory(dir=root) as directory:
+# System temp, not the repo: the compiler writes its .obj beside the source,
+# and a killed run used to leave both in the tree root.
+with tempfile.TemporaryDirectory() as directory:
     src = Path(directory) / 'fan_ramp_test.c'
     src.write_text(source, encoding='utf-8')
     command = args.cc + ['-std=c99', '-Wall', '-Wextra', str(src)]

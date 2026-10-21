@@ -24,7 +24,7 @@ Registers:
   0x11 RETRIES  CMD_REPORT_FAIL counter
   0x12 PINS     control-pin snapshot
   0x13 LASTERR  0 none / 1 illegal / 2 bad magic / 3 FLASH / 4 BUSY
-  0x14 VERSION  0x05
+  0x14 VERSION  0x06
   0x15 COMPLETED  executed commands modulo 256
   0x16 RX_OVERRUN detected UART gaps modulo 256
   0x24-0x2F UID  PY32 unique device ID, 96 bits read-only (3 words BE)
@@ -32,7 +32,8 @@ Registers:
                                     AHTSTAT / FANDUTY / TECDUTY
   0x36-0x43 live sensors: FANRPM(u16BE) / COLDTEMP(s32BE) / HOTTEMP(s32BE) /
                          DEWPOINT(s32BE)
-  0x44-0xD7 NVRAM parameter window: 37 slots x 4-byte big-endian values
+  0x0100..  NVRAM parameter window: 4-byte big-endian values (slot n at
+            0x0100 + 4*n; the table moved out of the 8-bit map in v6)
 
 Commands (0x00 <- [0xA5][cmdId][param]):
   1 RESET, 2 ENTER_DFU, 3 REPORT_FAIL, 4 SAVE_PARAMS, 5 DEFAULT_PARAMS, 6 RELOAD_PARAMS,
@@ -81,14 +82,14 @@ TRES_CMD_RELOAD_PARAMS = 6
 TRES_CMD_RESET_MCU = 7
 
 # NVRAM parameter window: slot index -> (name, unit, scale-for-display)
-TRES_REG_NV_BASE = 0x44
+TRES_REG_NV_BASE = 0x0100
 TRES_REG_NV_LEN = 4
 NVM_Q16_SCALE = 65536.0   # Q16 fixed point: raw = round(value * 65536)
 
 # AES challenge-response authentication window (firmware: TRES_AES_ENABLE).
-#   Placed above the NVRAM parameter window (0x44..0xD7 for 37 slots).
-#   0xD8..0xE7  CHALLENGE (W) 16 bytes big-endian
-#   0xE8..0xF7  RESPONSE (R)  AES-128-ECB(device_key, challenge)
+#   In the low 256-byte map; the parameter table now lives at 0x0100..
+#   0x00D8..0x00E7  CHALLENGE (W) 16 bytes big-endian
+#   0x00E8..0x00F7  RESPONSE (R)  AES-128-ECB(device_key, challenge)
 TRES_REG_CHAL_BASE = 0xD8
 TRES_REG_RESP_BASE = 0xE8
 TRES_AUTH_LEN = 16
@@ -244,11 +245,27 @@ class Tres:
         self.addr = addr
 
     def read_reg(self, reg, n=1):
-        """Combined transaction: write regPtr, repeated start, read n bytes."""
-        wr = self._i2c_msg.write(self.addr, struct.pack("B", reg))
+        """Combined transaction: write the 16-bit word address (MSB then LSB),
+        repeated start, read n bytes.
+
+        v6 protocol: the address is two bytes on the wire (AT24C1024 style).
+        The low 256 bytes keep the old register map, so every pre-v6 constant
+        still names the same register - only the encoding changed.
+        """
+        wr = self._i2c_msg.write(self.addr, struct.pack(">H", reg))
         rd = self._i2c_msg.read(self.addr, n)
         self.bus.i2c_rdwr(wr, rd)
         return list(rd)
+
+    def write_reg(self, reg, data):
+        """16-bit word address followed by the data bytes, one transaction.
+
+        smbus block writes take a single command byte, so the address MSB goes
+        there and the LSB rides at the front of the payload - the slave sees
+        exactly the same byte stream either way.
+        """
+        payload = list(struct.pack(">H", reg)) + list(data)
+        self.bus.write_i2c_block_data(self.addr, payload[0], payload[1:])
 
     def send_cmd(self, magic, cmd, param=0):
         """Write one command WITHOUT waiting for its completion.
@@ -261,15 +278,14 @@ class Tres:
         """
         if self.status() & 0x20:
             raise RuntimeError("MCU command mailbox busy; command not sent")
-        self.bus.write_i2c_block_data(
-            self.addr, TRES_REG_CMD, [magic, cmd, param])
+        self.write_reg(TRES_REG_CMD, [magic, cmd, param])
 
     def write_cmd(self, magic, cmd, param=0):
         """Single-writer protocol v3: wait for this command's completion."""
         before = self.read_reg(0x15)[0]
         if self.status() & 0x20:
             raise RuntimeError("MCU command mailbox busy; command not sent")
-        self.bus.write_i2c_block_data(self.addr, TRES_REG_CMD, [magic, cmd, param])
+        self.write_reg(TRES_REG_CMD, [magic, cmd, param])
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             status = self.status()
@@ -290,10 +306,9 @@ class Tres:
 
     def write_slot(self, slot, value):
         """Write one NVRAM slot (4 bytes big-endian, commits on byte 4)."""
-        self.bus.write_i2c_block_data(
-            self.addr, TRES_REG_NV_BASE + slot * TRES_REG_NV_LEN,
-            [(value >> 24) & 0xFF, (value >> 16) & 0xFF,
-             (value >> 8) & 0xFF, value & 0xFF])
+        self.write_reg(TRES_REG_NV_BASE + slot * TRES_REG_NV_LEN,
+                       [(value >> 24) & 0xFF, (value >> 16) & 0xFF,
+                        (value >> 8) & 0xFF, value & 0xFF])
 
     def status(self):
         return self.read_reg(TRES_REG_STATUS)[0]
@@ -341,11 +356,11 @@ slave with read-only inspection by default. --commands and the optional
 write modes below mutate device state:
 
   [1] probe:    read 0x10..0x14 (STATUS/RETRIES/PINS/LASTERR/VERSION)
-  [1b] uid:     read 0x24..0x2F (PY32 96-bit unique device ID, read-only)
+  [1b] uid:     read 0x0024..0x002F (PY32 96-bit unique device ID, read-only)
   [2] status:   read the machine-state block 0x30..0x35
                 (SDM845 boot state, TEC alarms, AHT20 status, fan/TEC duty)
   [3] --commands only: CMD_REPORT_FAIL x2 (changes RETRIES)
-  [4] params:   dump the NVRAM parameter window 0x44..0xD7 (37 slots x 4B)
+  [4] params:   dump the NVRAM parameter window 0x0100.. (4B per slot)
   [5] action:   one of --reset / --dfu / --params / --set, or skipped
 
 Protocol (write): first byte selects the register pointer, following bytes
@@ -383,8 +398,8 @@ Commands (register 0x00 <- [0xA5][cmdId][param]):
   4 SAVE_PARAMS    persist the NVRAM RAM cache to FLASH
   5 DEFAULT_PARAMS reload firmware defaults into the NVRAM RAM cache
 
-NVRAM parameter window (0x44..0xD7, 4-byte big-endian per slot):
-  slot n lives at 0x44 + 4*n; the 4th byte written commits the value into
+NVRAM parameter window (0x0100.., 4-byte big-endian per slot):
+  slot n lives at 0x0100 + 4*n; the 4th byte written commits the value into
   the RAM cache. Persist with SAVE_PARAMS. --set accepts any of these names
   (case-insensitive); Q16 gain slots display as raw/65536:
 
@@ -445,7 +460,7 @@ Exit status:
 
 Prerequisites:
   smbus2 (pip3 install smbus2) and /dev/i2c-<bus> readable by the user.
-  The slave must be powered and the VERSION register must read 0x05.
+  The slave must be powered and the VERSION register must read 0x06.
 """
     ap = argparse.ArgumentParser(
         description=description,
@@ -508,11 +523,11 @@ Prerequisites:
     print("    GPIO: PINS=0x{:02X} [{}]".format(pins, fmt_pins(pins)))
     print("    RETRIES={}  LASTERR={}  VERSION=0x{:02X}".format(
         retries, TRES_ERR_NAMES.get(lasterr, "?"), version))
-    if version != 0x05:
+    if version != 0x06:
         sys.exit("    VERSION mismatch - slave not responding as expected")
 
     print("    UART receive gaps: {}".format(t.read_reg(0x16)[0]))
-    print("[1b] PY32 unique device ID: read 0x24..0x2F")
+    print("[1b] PY32 unique device ID: read 0x0024..0x002F")
     uid = t.read_reg(TRES_REG_UID, TRES_REG_UID_LEN)
     print("    UID={} (96-bit, word0..word2, big-endian)".format(fmt_uid(uid)))
     if all(b in (0x00, 0xFF) for b in uid):
@@ -557,7 +572,7 @@ Prerequisites:
     else:
         print("[3] command writes skipped (enable with --commands)")
 
-    print("[4] NVRAM parameter window: read 0x44..0x{:02X}".format(
+    print("[4] NVRAM parameter window: read 0x0100..0x{:04X}".format(
         TRES_REG_NV_BASE + TRES_REG_NV_LEN * len(NV_PARAMS) - 1))
     raw = t.read_reg(TRES_REG_NV_BASE, TRES_REG_NV_LEN * len(NV_PARAMS))
     for i, (name, unit, scale) in enumerate(NV_PARAMS):
@@ -730,7 +745,7 @@ Prerequisites:
         chal = secrets.token_bytes(TRES_AUTH_LEN)
         print("[5] AES challenge-response: write 16 B to 0x{:02X}, "
               "read from 0x{:02X}".format(TRES_REG_CHAL_BASE, TRES_REG_RESP_BASE))
-        t.bus.write_i2c_block_data(t.addr, TRES_REG_CHAL_BASE, list(chal))
+        t.write_reg(TRES_REG_CHAL_BASE, list(chal))
         resp = t.read_reg(TRES_REG_RESP_BASE, TRES_AUTH_LEN)
 
         enc = Cipher(algorithms.AES(AES_DEVICE_KEY), modes.ECB(),
@@ -761,9 +776,9 @@ Prerequisites:
             except Exception:
                 version = None
                 continue
-            if version == 0x05:
+            if version == 0x06:
                 break
-        if version != 0x05:
+        if version != 0x06:
             sys.exit("    FAIL: MCU not reachable after reset (last VERSION={})"
                      .format("none" if version is None else "0x{:02X}".format(version)))
         print("    after reset: VERSION=0x{:02X}".format(version))

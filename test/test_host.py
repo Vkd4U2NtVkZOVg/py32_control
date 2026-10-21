@@ -20,9 +20,11 @@ class HostDevice(Device):
         self.closed = True
 
     def write_i2c_block_data(self, addr, reg, data):
-        if reg == 0x20:
-            self.temp = data[:]
-            self.writes.append((reg, data[:]))
+        # v6 word address: reg is the MSB, data[0] the LSB, the rest is payload.
+        addr16 = (reg << 8) | (data[0] if data else 0)
+        if addr16 == 0x20:                 # SDM845 temperature window
+            self.temp = list(data[1:])
+            self.writes.append((addr16, list(data[1:])))
         else:
             super().write_i2c_block_data(addr, reg, data)
 
@@ -61,7 +63,7 @@ class HostTests(unittest.TestCase):
     def test_version_mismatch_is_rejected(self):
         dev = HostDevice()
         dev.version = 4
-        with self.assertRaisesRegex(RuntimeError, '0x05'):
+        with self.assertRaisesRegex(RuntimeError, '0x06'):
             run(dev, ['status'])
         self.assertTrue(dev.closed)
 
