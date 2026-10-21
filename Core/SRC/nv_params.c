@@ -150,7 +150,7 @@ static const uint32_t s_defaults[ NVM_PARAM_COUNT ] = {
     [NV_TEC_PID_KP_Q16]                = NVM_Q16( 0.01f ),
     [NV_TEC_PID_KI_Q16]                = NVM_Q16( 0.01f ),
     [NV_TEC_PID_KD_Q16]                = NVM_Q16( 0.25f ),
-    [NV_TEC_TARGET_BASE_MILLIC]        = 45000u,
+    [NV_TEC_TARGET_BASE_MILLIC]        = 35000u,
     [NV_TEC_HOT_OVERTEMP_MILLIC]       = 80000u,
     [NV_TEC_HOT_DANGER_MILLIC]         = 90000u,
     [NV_TEC_CURRENT_FEEDFORWARD_MA]    = 2000u,/* RESERVED, no consumer: the current-
@@ -160,7 +160,7 @@ static const uint32_t s_defaults[ NVM_PARAM_COUNT ] = {
     [NV_TEC_CURRENT_DANGER_MA]         = 3000u,
     [NV_TEC_FAN_MIN_RPM]               = 500u,
     [NV_TEC_CONTROL_PERIOD_MS]         = 500u,
-    [NV_TEC_DAC_MAX_CTRL_MV]           = 1600u,/* FB-injection window top = TEC OFF
+    [NV_TEC_DAC_MAX_CTRL_MV]           = 1500u,/* FB-injection window top = TEC OFF
                                                   end: injection cancels the R2
                                                   current and VOUT pins at ≈0 V.
                                                   R3=20k theory puts the pin at
@@ -170,7 +170,7 @@ static const uint32_t s_defaults[ NVM_PARAM_COUNT ] = {
                                                   Bench-calibrate the exact point.  */
     [NV_TEC_FAN_TEMP_BASE_MILLIC]      = 40000u,
     [NV_TEC_FAN_TEMP_FULL_MILLIC]      = 60000u,
-    [NV_TEC_FAN_DUTY_BASE]             = 30u,
+    [NV_TEC_FAN_DUTY_BASE]             = 5u,
     [NV_TEC_CURRENT_SHUNT_UOHM]        = 20000u,
     [NV_TEC_CURRENT_AMP_GAIN]          = 50u,
     [NV_TEC_CURRENT_DIVIDER_NUM]       = 1u,
