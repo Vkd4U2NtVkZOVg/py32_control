@@ -56,11 +56,11 @@ extern "C" {
 #define FAN_TIMER_CLOCK_HZ        (32000000UL)
 #endif
 /* Soft-ramp rate limit: the fan duty slews toward the requested value at no
- * more than this many percent per second. 30 %/s moves 30..100 % in ~2.3 s,
+ * more than this many percent per second. 2 %/s moves 2..100 % in ~48 s,
  * which is smooth enough to remove audible steps in the normal hot-side ramp.
  * The protection paths do NOT rely on it - they use the immediate writer. */
 #ifndef FAN_RAMP_MAX_PCT_PER_S
-#define FAN_RAMP_MAX_PCT_PER_S    (30u)
+#define FAN_RAMP_MAX_PCT_PER_S    (2u)
 #endif
 /* Fan power-enable polarity. The current board drives a high-side switch:
  * FAN_PWR_EN high = rail on. On an inverting board set this to 0. */
