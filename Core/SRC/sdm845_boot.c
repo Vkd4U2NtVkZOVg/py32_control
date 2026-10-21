@@ -84,7 +84,7 @@
 /* Post-login command chain (sent once per STAGE entry over TX DMA). */
 static const char SDM845_CMD_ACCOUNT[] = "comma\r\n";                 /* stage 3 */
 static const char SDM845_CMD_PASSWORD[] = "comma\r\n";                /* stage 4 */
-static const char SDM845_CMD_AMIXER[] = "\r\n\r\namixer set PCM 100%\r\n\r\n\r\n";    /* stage 5 */
+static const char SDM845_CMD_AMIXER[] = "\r\n\r\nsudo amixer set PCM 100%\r\n\r\n\r\n";    /* stage 5 */
 
 /*============================================================================*/
 /* TX queue: one command pending at a time. A send rejected by TxBusy() is    */
