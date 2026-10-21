@@ -318,7 +318,8 @@ static qSM_Status_t st_BootCheck_Cb( qSM_Handler_t h )
              * latch comes from the RX ISR and can fire in the same gap the
              * timeout expires - a poll-only check would lose that race and
              * reset a just-booted loader. */
-            if ( Sdm845_Detect_IsStage1Seen() != 0u ) {
+            if ( Sdm845_Detect_IsStage1Seen() != 0u || 
+                 LL_GPIO_IsInputPinSet( SOM_BOOTED_Port, SOM_BOOTED_Pin ) != 0u ) {
                 h->NextState = &stStage2Wait;
                 return qSM_STATUS_SIGNAL_HANDLED;
             }

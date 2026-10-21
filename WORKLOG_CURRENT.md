@@ -350,7 +350,7 @@ stateDiagram-v2
 
     state "BOOT_CHECK\n(STAGE1)" as BOOT_CHECK
     BOOT_CHECK : entry / keys released
-    BOOT_CHECK : do / match "Loader Build Info"
+    BOOT_CHECK : do / match "UEFI Start" or SOM_BOOTED == HIGH
     BOOT_CHECK --> STAGE2_WAIT : [stage1 matched]
     BOOT_CHECK --> BOOT_RESET : [15 s timeout && retry < 3]
     BOOT_CHECK --> STRAP_FAIL : [15 s timeout && retry ≥ 3]
