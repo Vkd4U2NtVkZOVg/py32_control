@@ -99,6 +99,21 @@ static void sdm845_matcher_reset( Sdm845_Matcher_t *m )
     m->seen = 0u;
 }
 
+/* Rewind EVERY automaton to its initial state WITHOUT clearing latched
+ * results. A stream gap (ring overrun / delayed DMA IRQ) invalidates a PARTIAL
+ * match - a banner must never be stitched across missing bytes - but a match
+ * that already completed really happened. Stage 1/2 are per-power-cycle facts
+ * and the loader banner is printed exactly once per SoC boot, so erasing them
+ * here would make a legitimate boot undetectable for good. */
+static void sdm845_matchers_resync( void )
+{
+    s_stage1.q = 0u;
+    s_stage2.q = 0u;
+    s_stage3.q = 0u;
+    s_stage4.q = 0u;
+    s_stage5.q = 0u;
+}
+
 /*---------------------------------------------------------------------------*/
 /* Periodic task: drain the ring, feed all matchers, track idle.              */
 /*---------------------------------------------------------------------------*/
@@ -111,10 +126,12 @@ static void sdm845_task_cb( qEvent_t e )
     (void)e;
 
     n = USART2_DMA_Read( tmp, sizeof( tmp ) );
-    if (USART2_DMA_TakeRxLoss()) {
-        Sdm845_Detect_ResetAll();
-        s_any_rx = 0u;
-        return;
+    if ( USART2_DMA_TakeRxLoss() != 0u ) {
+        /* Missing bytes invalidate every PARTIAL match (a banner must never
+         * be stitched across a gap) but not a latch that already completed.
+         * Rewind the automata and keep going: the idle / IsBooted()
+         * bookkeeping below still has to run for this cycle. */
+        sdm845_matchers_resync();
     }
     if ( n > 0u ) {
         for ( i = 0u ; i < n ; ++i ) {
