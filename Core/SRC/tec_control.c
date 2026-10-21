@@ -12,9 +12,8 @@
  * Control structure (deliberate separation of roles):
  *   - cold side (sdm_mc) : the controlled variable - PID feedback + dew-point
  *                          protection + SoC-tighten target input. The PID
- *                          feedback uses an EMA-smoothed cold sample (same
- *                          1/16 filter as the fan hot input); the protection
- *                          and target inputs keep the raw sample.
+ *                          feedback uses an EMA-smoothed cold sample; the
+ *                          protection and target inputs keep the raw sample.
  *   - hot side (hot_mc)  : protection input only - danger shutdown, warning
  *                          flag, and fan ramping; never feeds the PID error
  *   - ambient (env_mc)   : target compensation and common-mode feedforward,
@@ -120,33 +119,35 @@
  * never parked waiting for the band. */
 #define TEC_EN_ON_HYST_PCT        ( 2 )
 
-/* Fan-noise shaping. The hot-side ADC sample is a single 12-bit conversion
- * with no averaging, and the default fan ramp (30 % below 40 C, linear to
- * 100 % at 60 C) is 3.5 %/C - so sample noise alone can make the fan duty
- * flutter every 500 ms control cycle and the fan audibly breathe. Two
- * shaping layers are applied to the fan COMMAND only; the protection paths
- * keep working on the raw hot_mc so a real overtemp is never delayed, and
- * they reach the pin through tec_fan_force() rather than the shaped path:
- *   - TEC_FAN_HOT_EMA_DIV: first-order EMA divisor on the hot-side input to
- *     the fan ramp. alpha = 1/DIV; at Ts = 500 ms, DIV 8 gives a ~4 s
- *     time constant - long enough to break the thermal positive feedback
- *     while still letting a real sustained heat load ramp the fan up.
+/* Fan-noise shaping. Two layers are applied to the fan COMMAND only; the
+ * protection paths keep working on the raw hot_mc so a real overtemp is never
+ * delayed, and they reach the pin through tec_fan_force() rather than the
+ * shaped path:
+ *   - TEC_FAN_HOT_AVG_MS: a BOXCAR (moving average) window on the hot-side
+ *     input to the fan ramp - not an EMA. See the comment above
+ *     fan_hot_avg_push() for why: the disturbance is the PERIODIC ripple of
+ *     the intermittent TEC, and a boxcar one cycle long has exact zeros at
+ *     that frequency and all its harmonics while keeping unity DC gain.
+ *     Set it to the TEC's on/off cycle; 20 s at the 500 ms default period is
+ *     40 samples.
  *   - TEC_FAN_DUTY_HYSTERESIS_PCT: deadband on the commanded duty: the PWM
  *     only moves once the demand has moved more than +/- this many percent
  *     from what is actually on the pin. 2 % is ~0.6 C of hot-side movement:
  *     small swings no longer move the fan, a real change still steps it
- *     (the host regression pins this boundary). */
-#define TEC_FAN_HOT_EMA_DIV           ( 8u )
+ *     (the host regression pins this boundary). With the boxcar upstream the
+ *     deadband only has to absorb the residual, so it stays small - a large
+ *     band would trade the quiet for a static duty error of the same size. */
+#define TEC_FAN_HOT_AVG_MS            ( 20000u )
+#define TEC_FAN_HOT_AVG_SAMPLES_MAX   ( 64u )
 #define TEC_FAN_DUTY_HYSTERESIS_PCT   ( 2u )
 
-/* Cold-side control input: the same first-order EMA SHAPE as the fan hot
- * input, applied to the cold side so a single noisy 12-bit ADC sample cannot
- * shake the PID (and thereby the TEC duty and the heatsink). alpha = 1/DIV, so
- * at Ts = 500 ms the DIV 8 below is a ~4 s time constant. Kept as its own
- * macro, independent of TEC_FAN_HOT_EMA_DIV: the PID closed loop has a
- * different tolerance for added lag than the open-loop fan ramp, so the two
- * are tuned separately (they happen to share the value 8 today - this comment
- * deliberately does not restate that, retune either one freely). Only VALID
+/* Cold-side control input: a first-order EMA, applied to the cold side so a
+ * single noisy 12-bit ADC sample cannot shake the PID (and thereby the TEC
+ * duty and the heatsink). alpha = 1/DIV, so at Ts = 500 ms the DIV 8 below is
+ * a ~4 s time constant. The fan hot input is deliberately NOT filtered this
+ * way any more - its disturbance is a periodic square wave, not sample noise,
+ * so it gets a boxcar (see TEC_FAN_HOT_AVG_MS / fan_hot_avg_push()); the PID
+ * closed loop sees broadband noise and keeps the EMA. Only VALID
  * samples update the filter; the protection paths (sensor validity, dew-point
  * floor, SoC-tighten) and every PID-reset path keep using the raw sdm_mc so
  * they are never delayed, and the filter is reseeded from the real sample
@@ -395,11 +396,17 @@ static uint8_t     s_fan_started;   /* do not renew grace on each TEC enable */
 static uint8_t     s_dew_hold; /* latched low-output mode, 1 C release band */
 static int32_t     s_dew_target_mc;  /* last valid dew floor (both modes)     */
 static uint8_t     s_cold_fault;    /* reset PID from real feedback on recovery */
-static uint8_t     s_hot_fault;     /* reseed the fan EMA on hot-sensor recovery */
+static uint8_t     s_hot_fault;     /* reseed the fan average on hot-sensor recovery */
 static int32_t     s_cold_ema;          /* EMA-smoothed cold side for the PID       */
 static uint8_t     s_cold_ema_valid;    /* first-sample seed flag for the EMA       */
-static int32_t     s_fan_hot_ema;       /* EMA-smoothed hot side for the fan ramp   */
-static uint8_t     s_fan_hot_ema_valid; /* first-sample seed flag for the EMA       */
+/* Fan-ramp input: boxcar window over the hot side (see fan_hot_avg_push).
+ * s_fan_hot_avg_n is the ACTIVE length in samples (window_ms / loop period,
+ * clamped to the buffer); the other three are the ring state. */
+static int32_t     s_fan_hot_avg_buf[ TEC_FAN_HOT_AVG_SAMPLES_MAX ];
+static int32_t     s_fan_hot_avg_sum;   /* running sum of the window               */
+static uint8_t     s_fan_hot_avg_idx;   /* next slot to overwrite                  */
+static uint8_t     s_fan_hot_avg_fill;  /* samples currently in the window          */
+static uint8_t     s_fan_hot_avg_n;     /* active window length, samples            */
 static uint8_t     s_fan_last_duty;     /* last fan duty actually commanded (hyst.) */
 static volatile int32_t hot_mc;
 static volatile int32_t env_mc;
@@ -616,6 +623,88 @@ static int tec_dac_set( uint8_t duty )
     return tec_dac_write( duty, 0u );
 }
 
+/*============================================================================*/
+/* Fan-ramp input: boxcar (moving average) over one TEC on/off cycle           */
+/*============================================================================*/
+/* The disturbance this filter has to remove is NOT broadband ADC noise. With
+ * TEC_VEN switching (the EN deadband in TecControl_Cb) the hot side is a
+ * square wave whose period is the TEC's on/off cycle, and the fan ramp
+ * reproduces it one-for-one - that is the audible slow hunt.
+ *
+ * A first-order EMA can only attenuate such a ripple:
+ * |H| = 1/sqrt(1+(2*pi*f*tau)^2) reaches -20 dB only at tau ~ 1.6 cycles,
+ * i.e. tens of seconds of lag on every real load change - and it never
+ * reaches zero, so the fan always keeps moving a little.
+ *
+ * A boxcar of N samples instead has EXACT zeros at f = k/(N*Ts). When
+ * N*Ts equals the TEC cycle, the fundamental AND every harmonic are removed
+ * outright, while the DC gain stays exactly 1 - the average fan duty is
+ * unbiased. That is the point: a duty deadband buys the same quiet only by
+ * holding the fan off its correct value by the band width.
+ *
+ * A stable TEC cycle is not required: at N = 40 a 20 % period error still
+ * leaves the fundamental at |H| ~ 0.08 (-22 dB). Group delay is (N-1)/2
+ * cycles (~10 s at the defaults), inside the heatsink's own thermal time
+ * constant; every protection path keeps using the RAW hot_mc and reaches the
+ * pin through tec_fan_force(), so none of this delays an overtemp. */
+static void fan_hot_avg_push( int32_t v )
+{
+    uint8_t n = ( s_fan_hot_avg_n != 0u ) ? s_fan_hot_avg_n : 1u;
+
+    if ( s_fan_hot_avg_fill < n ) {
+        s_fan_hot_avg_buf[ s_fan_hot_avg_idx ] = v;
+        s_fan_hot_avg_sum += v;
+        ++s_fan_hot_avg_fill;
+    } else {
+        s_fan_hot_avg_sum += v - s_fan_hot_avg_buf[ s_fan_hot_avg_idx ];
+        s_fan_hot_avg_buf[ s_fan_hot_avg_idx ] = v;
+    }
+    if ( ++s_fan_hot_avg_idx >= n ) {
+        s_fan_hot_avg_idx = 0u;
+    }
+}
+
+/* Mean of the samples currently in the window. Before the window has filled
+ * (boot, or the cycles right after a reseed) it averages the samples it has,
+ * so the fan starts from the real temperature instead of 0 C. */
+static int32_t fan_hot_avg_value( void )
+{
+    return ( s_fan_hot_avg_fill != 0u )
+           ? ( s_fan_hot_avg_sum / (int32_t)s_fan_hot_avg_fill )
+           : 0;
+}
+
+/* Restart the window at one value: every slot holds the seed, so the average
+ * IS the seed immediately. Used on hot-sensor recovery - the window is frozen
+ * for the whole fault (the invalid path returns before the push), so without
+ * this the pre-fault temperature would keep being averaged in for a full
+ * window: with hot at 50 C a stale 35 C window commands the base 30 % instead
+ * of the ramp's 65 %. */
+static void fan_hot_avg_reset( int32_t seed )
+{
+    uint8_t i;
+    uint8_t n = ( s_fan_hot_avg_n != 0u ) ? s_fan_hot_avg_n : 1u;
+
+    for ( i = 0u; i < n; ++i ) {
+        s_fan_hot_avg_buf[ i ] = seed;
+    }
+    s_fan_hot_avg_sum  = seed * (int32_t)n;
+    s_fan_hot_avg_idx  = 0u;
+    s_fan_hot_avg_fill = n;
+}
+
+static void fan_hot_avg_clear( void )
+{
+    uint8_t i;
+
+    for ( i = 0u; i < TEC_FAN_HOT_AVG_SAMPLES_MAX; ++i ) {
+        s_fan_hot_avg_buf[ i ] = 0;
+    }
+    s_fan_hot_avg_sum  = 0;
+    s_fan_hot_avg_idx  = 0u;
+    s_fan_hot_avg_fill = 0u;
+}
+
 /* Heatsink fan is decoupled from the TEC PID output: base airflow while the
  * TEC is active, then a linear ramp over [fan_temp_base, fan_temp_full] on the
  * hot-side temperature, saturating at 100 %. */
@@ -787,26 +876,19 @@ static void TecControl_Cb( qEvent_t e )
         return;
     }
 
-    /* Fan ramp input: first-order EMA on the hot side so a single noisy
-     * 12-bit ADC sample cannot make the fan duty flutter. Only VALID samples
-     * update the filter; the protection paths above/below keep using the raw
-     * hot_mc, so a real overtemp is never delayed by the filter. */
+    /* Fan ramp input: boxcar average over one TEC cycle (see
+     * fan_hot_avg_push). Only VALID samples enter the window; the protection
+     * paths above/below keep using the raw hot_mc, so a real overtemp is
+     * never delayed by the average. */
     if ( s_hot_fault != 0u ) {
-        /* The filter was frozen for the whole fault (this branch is only
+        /* The window was frozen for the whole fault (this branch is only
          * reached with a valid sample, and the invalid path above returns
-         * before the update). Restart it from the real temperature instead of
-         * ramping the fan up from a pre-fault value: with hot at 50 C the
-         * stale filter commanded the base 30 % instead of the ramp's 65 %. */
-        s_hot_fault         = 0u;
-        s_fan_hot_ema       = hot_mc;
-        s_fan_hot_ema_valid = 1u;
-    }
-
-    if ( s_fan_hot_ema_valid == 0u ) {
-        s_fan_hot_ema       = hot_mc;
-        s_fan_hot_ema_valid = 1u;
+         * before the push). Restart it AT the real temperature instead of
+         * letting pre-fault samples dominate the next full window. */
+        s_hot_fault = 0u;
+        fan_hot_avg_reset( hot_mc );
     } else {
-        s_fan_hot_ema += ( hot_mc - s_fan_hot_ema ) / (int32_t)TEC_FAN_HOT_EMA_DIV;
+        fan_hot_avg_push( hot_mc );
     }
 
     /*--- 1c. current-sense failure is FAIL-SAFE, not fall-back -------------*/
@@ -1218,7 +1300,7 @@ static void TecControl_Cb( qEvent_t e )
      *     must not kill the cooling;
      *   - recovery is automatic: a healthy RPM sample clears the timer and
      *     the TEC re-enables through the normal deadband/first-enable path. */
-    fan_duty = tec_fan_duty_from_hot( s_fan_hot_ema );
+    fan_duty = tec_fan_duty_from_hot( fan_hot_avg_value() );
     fan_duty = tec_fan_duty_hysteresis( fan_duty );
 
 #if ( TEC_FAN_FAULT_ENABLE == 1 )
@@ -1333,8 +1415,21 @@ void TecControl_Init( void )
     s_hot_fault    = 0u;
     s_cold_ema       = 0;
     s_cold_ema_valid = 0u;
-    s_fan_hot_ema       = 0;
-    s_fan_hot_ema_valid = 0u;
+    /* Fan boxcar window: one TEC cycle worth of samples. The loop period is
+     * fixed for the run (see s_loop_period_ms), so N is too - a slower period
+     * just means fewer, wider samples for the same wall-clock window. */
+    {
+        uint32_t n = TEC_FAN_HOT_AVG_MS / (uint32_t)s_loop_period_ms;
+
+        if ( n < 1u ) {
+            n = 1u;
+        }
+        if ( n > TEC_FAN_HOT_AVG_SAMPLES_MAX ) {
+            n = TEC_FAN_HOT_AVG_SAMPLES_MAX;
+        }
+        s_fan_hot_avg_n = (uint8_t)n;
+    }
+    fan_hot_avg_clear();
     s_fan_last_duty     = 0xFFu;   /* "no previous duty" so the first ramp applies */
     tec_set_enabled( 0u );   /* held off until the SDM845 thermal precheck passes */
 
