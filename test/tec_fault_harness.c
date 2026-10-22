@@ -22,6 +22,129 @@ static void reset_fixture(void)
     s_p.ff_enable = 0;
     s_p.cur_danger_ma = 3000;
 }
+/* --- parameter validation -------------------------------------------------
+ * tec_params_load() runs 18 invariants over the NVRAM image; each violated one
+ * falls back to the factory default, so a host write or a FLASH bit flip
+ * cannot push the control math into a divide-by-zero, an inverted ramp or an
+ * unsigned wrap.
+ *
+ * reset_fixture() is deliberately NOT used here: it overwrites s_p AFTER the
+ * load (fan_duty_base = 30, dac window 760..1600, ...), which would hide the
+ * very values under test. params_reset() only seeds params[] and reloads. */
+static void params_reset(void)
+{
+    unsigned i;
+
+    for (i = 0u; i < NVM_PARAM_COUNT; ++i) {
+        params[ i ] = s_defaults[ i ];
+    }
+    TecControl_Init();
+}
+
+static void params_validation_tests(void)
+{
+    /* 1. Temperature envelope: outside -40..150 C -> factory default. */
+    params_reset();
+    params[ NV_TEC_HOT_OVERTEMP_MILLIC ] = 0x7FFFFFFFu;
+    TecControl_Init();
+    assert(s_p.hot_overtemp_millic == (int32_t)s_defaults[ NV_TEC_HOT_OVERTEMP_MILLIC ]);
+
+    /* 2. target_offset has its own +/-20 C window, not the temperature one. */
+    params_reset();
+    params[ NV_TEC_TARGET_OFFSET_MILLIC ] = 25000u;
+    TecControl_Init();
+    assert(s_p.target_offset_millic == 0);
+
+    /* 3. DAC window inverted -> both ends reset (span would wrap to ~2^32). */
+    params_reset();
+    params[ NV_TEC_DAC_MIN_CTRL_MV ] = 2000u;
+    params[ NV_TEC_DAC_MAX_CTRL_MV ] = 1000u;
+    TecControl_Init();
+    assert(s_p.dac_min_ctrl_mv == (int32_t)s_defaults[ NV_TEC_DAC_MIN_CTRL_MV ]);
+    assert(s_p.dac_max_ctrl_mv == (int32_t)s_defaults[ NV_TEC_DAC_MAX_CTRL_MV ]);
+
+    /* 4. Fan ramp span inverted -> both reset (full <= base divides by 0). */
+    params_reset();
+    params[ NV_TEC_FAN_TEMP_BASE_MILLIC ] = 80000u;
+    params[ NV_TEC_FAN_TEMP_FULL_MILLIC ] = 70000u;
+    TecControl_Init();
+    assert(s_p.fan_temp_base_millic == (int32_t)s_defaults[ NV_TEC_FAN_TEMP_BASE_MILLIC ]);
+    assert(s_p.fan_temp_full_millic == (int32_t)s_defaults[ NV_TEC_FAN_TEMP_FULL_MILLIC ]);
+
+    /* 5. Hot thresholds inverted -> the warning would never fire first. */
+    params_reset();
+    params[ NV_TEC_HOT_OVERTEMP_MILLIC ] = 90000u;
+    params[ NV_TEC_HOT_DANGER_MILLIC ]   = 80000u;
+    TecControl_Init();
+    assert(s_p.hot_overtemp_millic == (int32_t)s_defaults[ NV_TEC_HOT_OVERTEMP_MILLIC ]);
+    assert(s_p.hot_danger_millic == (int32_t)s_defaults[ NV_TEC_HOT_DANGER_MILLIC ]);
+
+    /* 6. Non-positive current danger limit. */
+    params_reset();
+    params[ NV_TEC_CURRENT_DANGER_MA ] = 0u;
+    TecControl_Init();
+    assert(s_p.cur_danger_ma == (int32_t)s_defaults[ NV_TEC_CURRENT_DANGER_MA ]);
+
+    /* 7. Non-positive environment compensation knee. */
+    params_reset();
+    params[ NV_TEC_ENV_COMP_TEMP_MILLIC ] = 0u;
+    TecControl_Init();
+    assert(s_p.env_comp_temp_millic == (int32_t)s_defaults[ NV_TEC_ENV_COMP_TEMP_MILLIC ]);
+
+    /* 8. PID gains must be positive or TecPid_Init() rejects them. */
+    params_reset();
+    params[ NV_TEC_PID_KP_Q16 ] = 0u;
+    TecControl_Init();
+    assert(s_p.pid_kp > 0.0f);
+
+    /* 9. Soft-start step outside 1..100 %. */
+    params_reset();
+    params[ NV_TEC_RAMP_STEP_PERCENT ] = 101u;
+    TecControl_Init();
+    assert(s_p.ramp_step_percent == (int32_t)s_defaults[ NV_TEC_RAMP_STEP_PERCENT ]);
+
+    /* 10. Deadband percentage outside 0..100. */
+    params_reset();
+    params[ NV_TEC_EN_OFF_PCT ] = 101u;
+    TecControl_Init();
+    assert(s_p.en_off_pct == (int32_t)s_defaults[ NV_TEC_EN_OFF_PCT ]);
+
+    /* 11. Base airflow percentage outside 0..100. */
+    params_reset();
+    params[ NV_TEC_FAN_DUTY_BASE ] = 101u;
+    TecControl_Init();
+    assert(s_p.fan_duty_base == (int32_t)s_defaults[ NV_TEC_FAN_DUTY_BASE ]);
+
+    /* 12. Control period outside its supported range. */
+    params_reset();
+    params[ NV_TEC_CONTROL_PERIOD_MS ] = 1u;
+    TecControl_Init();
+    assert(s_p.control_period_ms == (int32_t)s_defaults[ NV_TEC_CONTROL_PERIOD_MS ]);
+
+    /* 13. Plausibility window inverted -> is_temp_valid() would reject every
+     *     reading and each cycle would fall back to the target. */
+    params_reset();
+    params[ NV_TEC_TEMP_VALID_MIN_MILLIC ] = 100000u;
+    params[ NV_TEC_TEMP_VALID_MAX_MILLIC ] = 50000u;
+    TecControl_Init();
+    assert(s_p.temp_valid_min_millic == (int32_t)s_defaults[ NV_TEC_TEMP_VALID_MIN_MILLIC ]);
+    assert(s_p.temp_valid_max_millic == (int32_t)s_defaults[ NV_TEC_TEMP_VALID_MAX_MILLIC ]);
+
+    /* 14. Current plausibility below the danger limit. */
+    params_reset();
+    params[ NV_TEC_CURRENT_VALID_MAX_MA ] = 1000u;   /* default danger is 3000 */
+    TecControl_Init();
+    assert(s_p.current_valid_max_ma == (int32_t)s_defaults[ NV_TEC_CURRENT_VALID_MAX_MA ]);
+
+    /* 15. Foldback gain of zero would turn the lift into a no-op. */
+    params_reset();
+    params[ NV_TEC_HOT_FB_GAIN_Q16 ] = 0u;
+    TecControl_Init();
+    assert(s_p.hot_fb_gain_q16 != 0u);
+
+    puts("Parameter validation tests passed");
+}
+
 int main(int argc, char **argv)
 {
     uint32_t ma = 0;
@@ -41,6 +164,8 @@ int main(int argc, char **argv)
         puts("Current conversion overflow tests passed");
         return 0;
     }
+    params_validation_tests();
+
     reset_fixture();
     /* A freshly initialised PID must reseed its history from the REAL
      * measurement before its first update. The incremental P/D terms read a

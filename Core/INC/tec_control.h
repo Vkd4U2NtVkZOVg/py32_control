@@ -78,7 +78,13 @@ extern "C" {
  * the stall logic would latch TEC_ALARM_FAN_FAULT and the sustained-stall
  * interlock would permanently block the first-enable path. Set to 0 to
  * disable FAN_FAULT detection, the stall cut and the spool-up grace timer;
- * the fan PWM itself (hot-side ramp) is unaffected. Default 1 = enabled. */
+ * the fan PWM itself (hot-side ramp) is unaffected.
+ *
+ * Default 0: this build checks fan health outside the firmware. Enabling the
+ * interlock without a tach wired makes RPM read 0 forever, which latches
+ * FAN_FAULT and holds the TEC off permanently (the clear condition needs
+ * RPM >= NV_TEC_FAN_MIN_RPM, which never arrives). Set to 1 on a board with a
+ * tach, after confirming the 30 % duty speed clears NV_TEC_FAN_MIN_RPM. */
 #ifndef TEC_FAN_FAULT_ENABLE
 #define TEC_FAN_FAULT_ENABLE        (0u)
 #endif

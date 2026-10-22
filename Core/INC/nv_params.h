@@ -41,7 +41,7 @@
  *   NvParams_Save();                    // persist the RAM cache to FLASH
  *
  * The I2C slave exposes every slot as a 4-byte big-endian window at
- * 0x40..0xCF (tres_i2c_slave.h), plus SAVE_PARAMS / DEFAULT_PARAMS / RELOAD_PARAMS commands.
+ * 0x0100 + 4*n (tres_i2c_slave.h), plus SAVE_PARAMS / DEFAULT_PARAMS / RELOAD_PARAMS commands.
  */
 #ifndef __NV_PARAMS_H__
 #define __NV_PARAMS_H__
@@ -60,9 +60,26 @@ extern "C" {
 /* Q16 fixed-point scale for float parameters stored as uint32. */
 #define NVM_Q16_SCALE        (65536.0f)
 
+/* ---------------------------------------------------------------------------
+ * Range helpers for parameter validation.
+ *
+ * Every operand is evaluated once per comparison, so pass plain variables or
+ * literals - never an expression with side effects. Both bounds are
+ * inclusive, which is how every window in this firmware is specified
+ * (a duty of exactly 100 % and a duty of exactly 0 % are both legal).
+ *
+ * Used by the loaders that turn a corrupt slot back into its factory default
+ * (tec_params_load, precheck_params_load); keeping the predicate in one place
+ * makes "is this value inside the window" read the same everywhere instead of
+ * being spelled out as a different permutation of < and || in each block.
+ * ------------------------------------------------------------------------- */
+#define IN_RANGE( v, lo, hi )       ( ( (v) >= (lo) ) && ( (v) <= (hi) ) )
+#define OUTSIDE_RANGE( v, lo, hi )  ( ( (v) < (lo) ) || ( (v) > (hi) ) )
+#define IS_PERCENT( v )             IN_RANGE( (v), 0, 100 )
+
 /**
  * @brief TEC parameter slots (also the I2C window slot index: slot n lives at
- *        register 0x44 + 4*n, big-endian). Do not reorder once deployed; bump
+ *        register 0x0100 + 4*n, big-endian). Do not reorder once deployed; bump
  *        NVM_VERSION instead on a layout change.
  *
  * SIGN CONVENTION: every slot is transferred as a 4-byte UNSIGNED big-endian

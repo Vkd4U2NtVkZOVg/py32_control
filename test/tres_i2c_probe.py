@@ -13,11 +13,13 @@ Exercises the PY32F030 TRES register file (tres_i2c_slave.c) end to end:
      firmware defaults), then restore the WHOLE parameter table from a
      pre-test backup (every slot verified) - off by default.
 
-Protocol (tres_i2c_slave.h):
-  write: [regPtr] [data ...]      first byte selects the register pointer,
-                                  following bytes are data (auto-advance).
-  read : [regPtr] (write) RS [data ...]   register pointer auto-increments.
-  cmd  : reg 0x00 <- [0xA5] [cmdId] [param]
+Protocol (tres_i2c_slave.h, v6 - 16-bit word address):
+  write: [ADDR_MSB][ADDR_LSB] [data ...]   two address bytes select the
+                                  register pointer, following bytes are data
+                                  (auto-advance).
+  read : [ADDR_MSB][ADDR_LSB] (write) RS [data ...]
+                                  register pointer auto-increments.
+  cmd  : reg 0x0000 <- [0xA5] [cmdId] [param]   (after the two address bytes)
 
 Registers:
   0x10 STATUS   bit[3:0]=state bit[4]=host_ready bit[5]=cmd_busy bit[7]=last_err
@@ -373,9 +375,9 @@ write modes below mutate device state:
   [4] params:   dump the NVRAM parameter window 0x0100.. (4B per slot)
   [5] action:   one of --reset / --dfu / --params / --set, or skipped
 
-Protocol (write): first byte selects the register pointer, following bytes
-are data (register pointer auto-advances for burst writes). A command is
-three bytes at register 0x00: [0xA5][cmdId][param].
+Protocol (write): two address bytes (MSB then LSB) select the 16-bit word
+address (register pointer), following bytes are data (auto-advance for burst
+writes). A command is three bytes at register 0x0000: [0xA5][cmdId][param].
 """
     epilog = """\
 Modes (mutually exclusive, all off by default):

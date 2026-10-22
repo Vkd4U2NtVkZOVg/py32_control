@@ -16,16 +16,20 @@
   *                                    register pointer auto-increments while
   *                                    the master keeps clocking.
   *
- * Registers:
- *   0x00 CMD      W  command port (magic 0xA5 + TRES_CmdId_t + mode param)
- *   0x10 STATUS   R  bit[3:0]=state 4=host_ready 5=cmd_busy 6=reserved 7=last_err
- *   0x11 RETRIES  R  consecutive failure counter
- *   0x12 PINS     R  control-pin snapshot
- *   0x13 LASTERR  R  detail code of the last rejected command
- *   0x14 VERSION  R  interface version (TRES_IF_VERSION)
- *   0x15 COMPLETED R commands executed, modulo 256 (success or failure)
- *   0x16 RX_OVERRUN R detected/discarded UART receive gaps, modulo 256
- *   0x20 SDM845_TEMP RW 4-byte window, SDM845 temperature as int32
+ * The word address is 16 bits (MSB then LSB on the wire, AT24C1024 style).
+ * The low 256 bytes keep the original 8-bit map, so every address below is
+ * the old one with 0x00 in front; the parameter table moved above the map so
+ * its size is no longer bounded by the register space.
+ *
+ *   0x0000 CMD      W  command port (magic 0xA5 + TRES_CmdId_t + mode param)
+ *   0x0010 STATUS   R  bit[3:0]=state 4=host_ready 5=cmd_busy 6=reserved 7=last_err
+ *   0x0011 RETRIES  R  consecutive failure counter
+ *   0x0012 PINS     R  control-pin snapshot
+ *   0x0013 LASTERR  R  detail code of the last rejected command
+ *   0x0014 VERSION  R  interface version (TRES_IF_VERSION)
+ *   0x0015 COMPLETED R commands executed, modulo 256 (success or failure)
+ *   0x0016 RX_OVERRUN R detected/discarded UART receive gaps, modulo 256
+ *   0x0020 SDM845_TEMP RW 4-byte window, SDM845 temperature as int32
  *                    milli-degrees Celsius, written MSB first (big endian).
  *                    The value publishes atomically once ONE transaction has
  *                    delivered all 4 bytes from the window base; partial or
@@ -33,37 +37,40 @@
  *                    staging leftovers with fresh bytes). Readers use
  *                    TRES_I2C_Slave_GetSdm845Temp*(). Expires after 5000 ms;
  *                    host should publish at least once per second.
- *   0x24 UID      R  96-bit PY32 unique device ID, 12 bytes big-endian:
- *                    0x24..0x27 = UID[31:0], 0x28..0x2B = UID[63:32],
- *                    0x2C..0x2F = UID[95:64]. Sourced from UID_BASE
+ *   0x0024 UID      R  96-bit PY32 unique device ID, 12 bytes big-endian:
+ *                    0x0024..0x0027 = UID[31:0], 0x0028..0x002B = UID[63:32],
+ *                    0x002C..0x002F = UID[95:64]. Sourced from UID_BASE
  *                    (0x1FFF0E00) and cached at init; it is a factory
  *                    constant, so there is no commit/atomicity protocol and
  *                    writes are ignored like any other read-only register.
  *                    Note: with FLASH read-out protection enabled the UID
  *                    may read back as all 0x00 or all 0xFF on some parts.
- *   0x30 BOOTSTATE R  SDM845 boot FSM state (Sdm845_State_t, sdm845_boot.h)
- *   0x31 BOOTRETRY R  SDM845 boot retry counter (Sdm845_Boot_GetRetries)
- *   0x32 TECFLAGS  R  TEC control alarms (TEC_ALARM_* bitmask, tec_control.h)
- *   0x33 AHTSTAT   R  last AHT20 driver result code (0 OK, negative = error)
- *   0x34 FANDUTY   R  last fan duty commanded by any writer, percent
- *   0x35 TECDUTY   R  last TEC current command to the DAC, percent
- *   0x36-0x37 FANRPM R  live fan speed, uint16 big-endian (RPM), from
+ *   0x0030 BOOTSTATE R  SDM845 boot FSM state (Sdm845_State_t, sdm845_boot.h)
+ *   0x0031 BOOTRETRY R  SDM845 boot retry counter (Sdm845_Boot_GetRetries)
+ *   0x0032 TECFLAGS  R  TEC control alarms (TEC_ALARM_* bitmask, tec_control.h)
+ *   0x0033 AHTSTAT   R  last AHT20 driver result code (0 OK, negative = error)
+ *   0x0034 FANDUTY   R  last fan duty commanded by any writer, percent
+ *   0x0035 TECDUTY   R  last TEC current command to the DAC, percent
+ *   0x0036-0x0037 FANRPM R  live fan speed, uint16 big-endian (RPM), from
  *                        Fan_Get_LastRPM() (0 = off / not measured yet).
- *   0x38-0x3B COLDTEMP R live cold-side temperature, int32 big-endian
+ *   0x0038-0x003B COLDTEMP R live cold-side temperature, int32 big-endian
  *                        milli-degC, last TEC control-cycle measure.
- *   0x3C-0x3F HOTTEMP  R live hot-side temperature, int32 big-endian
+ *   0x003C-0x003F HOTTEMP  R live hot-side temperature, int32 big-endian
  *                        milli-degC, last TEC control-cycle measure.
- *   0x40-0x43 DEWPOINT R live dew-point temperature, int32 big-endian
+ *   0x0040-0x0043 DEWPOINT R live dew-point temperature, int32 big-endian
  *                        milli-degC, from the AHT20 measurement task
  *                        (INT32_MIN until the first successful sample).
- *   0x44..0xD7    RW  NVRAM parameter window: one 4-byte big-endian value per
- *                     slot. Slot n of NvParamTecId_t (nv_params.h) lives at
- *                     0x44 + 4*n. Values are 32-bit big-endian; a slot
+ *   0x00D8-0x00F7   RW  AES challenge/response (only when TRES_AES_ENABLE)
+ *   0x0100..        RW  NVRAM parameter window: one 4-byte big-endian value
+ *                     per slot. Slot n of NvParamTecId_t (nv_params.h) lives
+ *                     at 0x0100 + 4*n. Values are 32-bit big-endian; a slot
  *                     commits when ONE transaction delivers its 4 bytes
  *                     from the slot base (multi-slot bursts are fine;
  *                     mid-slot starts never commit). Persist with the
  *                     SAVE_PARAMS command.
- *                     (37 slots: 0x44 + 4*37 = 0xD8, so window 0x44..0xD7.)
+ *                     (0x0100 + 4*NVM_PARAM_COUNT = 42 slots today, so the
+ *                     window ends at 0x01A7. The 16-bit space holds far more
+ *                     than the 4 KB FLASH sector can persist.)
  ******************************************************************************
  */
 #ifndef __TRES_I2C_SLAVE_H__

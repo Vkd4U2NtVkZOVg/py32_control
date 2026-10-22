@@ -192,16 +192,20 @@ typedef struct {
     int32_t hot_fb_max_millic;      /* hot foldback: max cold-target lift       */
 } Tec_Params_t;
 
-/* Envelope guard for a milli-degree parameter: return v when sane, else its
- * factory default (see the TEC_TEMP_ENVELOPE_* macro comment). */
-static int32_t temp_param_or_default( int32_t v, uint8_t id )
+/* Return v when it sits inside [lo, hi], else the factory default for id.
+ * Every single-value guard below goes through here, so the "corrupt slot
+ * becomes the known-good value" rule lives in exactly one place. */
+static int32_t param_or_default( int32_t v, int32_t lo, int32_t hi, uint8_t id )
 {
-    if ( ( v < TEC_TEMP_ENVELOPE_MIN_MILLIC ) ||
-         ( v > TEC_TEMP_ENVELOPE_MAX_MILLIC ) ) {
-        return (int32_t)NvParams_GetDefault( id );
-    }
-    return v;
+    return IN_RANGE( v, lo, hi ) ? v : (int32_t)NvParams_GetDefault( id );
 }
+
+/* Absolute envelope every milli-degree parameter must satisfy (see the
+ * TEC_TEMP_ENVELOPE_* comment). A named wrapper keeps the nine temperature
+ * calls from repeating the two bounds. */
+#define temp_param_or_default( v, id ) \
+    param_or_default( (v), TEC_TEMP_ENVELOPE_MIN_MILLIC, \
+                           TEC_TEMP_ENVELOPE_MAX_MILLIC, (id) )
 
 static void tec_params_load( Tec_Params_t *p )
 {
@@ -247,10 +251,10 @@ static void tec_params_load( Tec_Params_t *p )
      * dew-point floor). Its own symmetric window instead of the temperature
      * envelope, and anything outside it falls back to the 0 default (no
      * compensation), exactly like a corrupt temperature slot. */
-    if ( ( p->target_offset_millic < -TEC_TARGET_OFFSET_MAX_MILLIC ) ||
-         ( p->target_offset_millic >  TEC_TARGET_OFFSET_MAX_MILLIC ) ) {
-        p->target_offset_millic = (int32_t)NvParams_GetDefault( NV_TEC_TARGET_OFFSET_MILLIC );
-    }
+    p->target_offset_millic = param_or_default( p->target_offset_millic,
+                                                -TEC_TARGET_OFFSET_MAX_MILLIC,
+                                                 TEC_TARGET_OFFSET_MAX_MILLIC,
+                                                NV_TEC_TARGET_OFFSET_MILLIC );
     p->hot_overtemp_millic    = temp_param_or_default( p->hot_overtemp_millic, NV_TEC_HOT_OVERTEMP_MILLIC );
     p->hot_danger_millic      = temp_param_or_default( p->hot_danger_millic, NV_TEC_HOT_DANGER_MILLIC );
     p->fan_temp_base_millic   = temp_param_or_default( p->fan_temp_base_millic, NV_TEC_FAN_TEMP_BASE_MILLIC );
@@ -314,36 +318,31 @@ static void tec_params_load( Tec_Params_t *p )
         p->pid_ki = (float)NvParams_GetDefault( NV_TEC_PID_KI_Q16 ) / NVM_Q16_SCALE;
         p->pid_kd = (float)NvParams_GetDefault( NV_TEC_PID_KD_Q16 ) / NVM_Q16_SCALE;
     }
-    if ( ( p->ramp_step_percent <= 0 ) || ( p->ramp_step_percent > 100 ) ) {
-        p->ramp_step_percent = (int32_t)NvParams_GetDefault( NV_TEC_RAMP_STEP_PERCENT );
-    }
-    if ( ( p->en_off_pct < 0 ) ||
-         ( p->en_off_pct > ( 100 - TEC_EN_ON_HYST_PCT ) ) ) {
-        /* The turn-ON point is en_off + TEC_EN_ON_HYST_PCT, so an off value
-         * within the top of the range would put the enable point above the
-         * highest duty the loop can ever command (100) - the TEC could then
-         * never be re-enabled, silently and permanently. */
-        p->en_off_pct = (int32_t)NvParams_GetDefault( NV_TEC_EN_OFF_PCT );
-    }
-    if ( ( p->fan_duty_base < 0 ) || ( p->fan_duty_base > 100 ) ) {
-        p->fan_duty_base = (int32_t)NvParams_GetDefault( NV_TEC_FAN_DUTY_BASE );
-    }
-    if ( ( p->fan_fault_min_duty < 0 ) || ( p->fan_fault_min_duty > 100 ) ) {
-        /* The commanded duty never exceeds 100, so a threshold above it
-         * makes the stall-detect condition unsatisfiable and fan-stall
-         * protection silently dead. 0 stays legal: detection then runs at
-         * any commanded duty (the duty>0 guard prevents the shutoff/
-         * restart lockup). */
-        p->fan_fault_min_duty = (int32_t)NvParams_GetDefault( NV_TEC_FAN_FAULT_MIN_DUTY );
-    }
-    if ( ( p->control_period_ms < TEC_PERIOD_MIN_MS ) ||
-         ( p->control_period_ms > TEC_PERIOD_MAX_MS ) ) {
-        p->control_period_ms = (int32_t)NvParams_GetDefault( NV_TEC_CONTROL_PERIOD_MS );
-    }
-    if ( ( p->dewpoint_margin_millic < 0 ) ||
-         ( p->dewpoint_margin_millic > TEC_TEMP_ENVELOPE_MAX_MILLIC ) ) {
-        p->dewpoint_margin_millic = (int32_t)NvParams_GetDefault( NV_TEC_DEWPOINT_MARGIN_MILLIC );
-    }
+    /* 0 would freeze the ramp, > 100 would jump straight to the ceiling. */
+    p->ramp_step_percent = param_or_default( p->ramp_step_percent, 1, 100,
+                                             NV_TEC_RAMP_STEP_PERCENT );
+    /* The turn-ON point is en_off + TEC_EN_ON_HYST_PCT, so an off value
+     * within the top of the range would put the enable point above the
+     * highest duty the loop can ever command (100) - the TEC could then
+     * never be re-enabled, silently and permanently. */
+    p->en_off_pct = param_or_default( p->en_off_pct, 0,
+                                      100 - TEC_EN_ON_HYST_PCT,
+                                      NV_TEC_EN_OFF_PCT );
+    p->fan_duty_base = param_or_default( p->fan_duty_base, 0, 100,
+                                         NV_TEC_FAN_DUTY_BASE );
+    /* The commanded duty never exceeds 100, so a threshold above it makes
+     * the stall-detect condition unsatisfiable and fan-stall protection
+     * silently dead. 0 stays legal: detection then runs at any commanded
+     * duty (the duty>0 guard prevents the shutoff/restart lockup). */
+    p->fan_fault_min_duty = param_or_default( p->fan_fault_min_duty, 0, 100,
+                                              NV_TEC_FAN_FAULT_MIN_DUTY );
+    p->control_period_ms = param_or_default( p->control_period_ms,
+                                             TEC_PERIOD_MIN_MS,
+                                             TEC_PERIOD_MAX_MS,
+                                             NV_TEC_CONTROL_PERIOD_MS );
+    p->dewpoint_margin_millic = param_or_default( p->dewpoint_margin_millic, 0,
+                                                  TEC_TEMP_ENVELOPE_MAX_MILLIC,
+                                                  NV_TEC_DEWPOINT_MARGIN_MILLIC );
     if ( p->temp_valid_min_millic >= p->temp_valid_max_millic ) {
         p->temp_valid_min_millic = (int32_t)NvParams_GetDefault( NV_TEC_TEMP_VALID_MIN_MILLIC );
         p->temp_valid_max_millic = (int32_t)NvParams_GetDefault( NV_TEC_TEMP_VALID_MAX_MILLIC );
@@ -1307,8 +1306,8 @@ static void TecControl_Cb( qEvent_t e )
     /* Tachometer-based stall detection (see rules above): the hot-side ramp
      * below is bypassed while a stall holds (fan driven at 100 %), and a
      * sustained stall cuts the TEC. Compiled out when TEC_FAN_FAULT_ENABLE
-     * is 0 (no fan fitted on the bench: RPM reads 0 forever, which would
-     * otherwise latch FAN_FAULT and block the first-enable interlock). */
+     * is 0 (bench builds check fan health externally; without a tach RPM reads
+     * 0 forever, which would latch FAN_FAULT and hold the TEC off). */
     fan_rpm  = Fan_Get_LastRPM();
 
     if ( s_fan_grace_ms != 0u ) {
