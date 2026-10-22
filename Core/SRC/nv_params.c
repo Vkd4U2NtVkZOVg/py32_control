@@ -29,7 +29,9 @@
 /*============================================================================*/
 #define NVM_BASE        (0x0800F000UL)  /**< last flash sector, page-aligned  */
 #define NVM_MAGIC       (0x4E564433u)   /**< 'NVD3'                            */
-#define NVM_VERSION     (8u)            /**< v8: TARGET_OFFSET direction changed:
+#define NVM_VERSION     (9u)            /**< v9: five SDM845 precheck slots added
+                                             (37 -> 42). v8 was: TARGET_OFFSET
+                                             direction changed:
                                              SIGNED +/-20 C, POSITIVE raises the
                                              target (v7 had an unsigned 0..20000
                                              magnitude that lowered it)        */
@@ -238,6 +240,15 @@ static const uint32_t s_defaults[ NVM_PARAM_COUNT ] = {
                                                   negative may sit below the
                                                   dew floor.
                                                   Default 0 = no compensation     */
+    /* SDM845 boot precheck (see nv_params.h). Defaults match the macros these
+     * replaced; the relations are checked in Sdm845_Boot_Init(). */
+    [NV_SDM845_PRECHECK_TEMP_MILLIC]     = 70000u, /* 70 °C: too hot to boot     */
+    [NV_SDM845_PRECHECK_CLEAR_MILLIC]    = 60000u, /* 60 °C: cool enough         */
+    [NV_SDM845_PRECHECK_VALID_MIN_MILLIC] = (uint32_t)( -20000 ), /* -20 °C      */
+    [NV_SDM845_PRECHECK_VALID_MAX_MILLIC] = 120000u,              /* 120 °C      */
+    [NV_SDM845_PRECHECK_MAX_S]           = 300u,   /* 5 min of cooling, then
+                                                      fail open so a dead AHT20
+                                                      cannot brick the boot      */
 };
 
 /*============================================================================*/

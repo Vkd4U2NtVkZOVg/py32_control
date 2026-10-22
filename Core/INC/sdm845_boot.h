@@ -12,8 +12,10 @@
  *     STAGE2/3/4/5_WAIT --timeout--> STRAP_FAIL (terminal, no reset)
  *
  * THERMAL_PRECHECK reads the AHT20 ambient temperature before powering anything:
- * if it exceeds SDM845_PRECHECK_TEMP_MILLIC the fan is run at full speed until
- * the temperature falls below SDM845_PRECHECK_CLEAR_MILLIC, then boot proceeds.
+ * if it exceeds NV_SDM845_PRECHECK_TEMP_MILLIC the fan is run at full speed
+ * until the temperature falls below NV_SDM845_PRECHECK_CLEAR_MILLIC, then boot
+ * proceeds. Both thresholds, the valid range and the give-up timeout are NVRAM
+ * slots (nv_params.h), loaded once in Sdm845_Boot_Init().
  *
  * STAGE3/4/5 drive the login + amixer command chain over TX DMA
  * (usart2_dma.h); STAGE3 entry routes the SoC RX line to the PY32 TX via the

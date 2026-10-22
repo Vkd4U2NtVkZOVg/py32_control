@@ -154,6 +154,146 @@ int main(void) {
     assert(s_boot.stateId == SDM845_STRAP_FAIL);
 }
 '''
+    # SDM845 thermal precheck: the five thresholds are NVRAM slots now, so the
+    # loader has to reject a record whose relations would make the state
+    # machine either cool forever or pass on the first poll. Also pins the
+    # hysteresis (hot -> cool -> clear) and the fail-open timeout.
+    yield 'precheck_params', COMMON + '#include "sdm845_boot.h"\n#include "nv_params.h"\n' + '''
+typedef int qSM_Status_t;
+typedef struct { int Signal; void *NextState; } Handler;
+typedef Handler *qSM_Handler_t;
+#define QSM_SIGNAL_ENTRY 1
+#define SDM845_TIMEOUT 2
+#define qSM_STATUS_SIGNAL_HANDLED 1
+#define qSM_STATUS_EXIT_SUCCESS 0
+#define SDM845_PRECHECK_POLL_MS 1000u
+
+static int stPowerOnWait;
+static struct {
+    uint8_t  stateId;
+    uint8_t  thermalReady;
+    uint8_t  precheckCooling;
+    uint16_t precheckPolls;
+} s_boot;
+static int32_t  ambient_mc;
+static int      fan_enabled, fan_duty;
+static uint32_t nv[ NV_PARAM_COUNT_MARKER ];
+static uint32_t nv_def[ NV_PARAM_COUNT_MARKER ];
+
+/* The file's own statics: function() slices the two functions but not the
+ * variables they share, so they are declared here with the same names. */
+static int32_t  s_precheckTempMc;
+static int32_t  s_precheckClearMc;
+static int32_t  s_precheckValidMinMc;
+static int32_t  s_precheckValidMaxMc;
+static uint32_t s_precheckMaxS;
+
+static qSM_Status_t st_ThermalPrecheck_Cb(qSM_Handler_t h);
+
+uint32_t NvParams_Get(uint8_t id) { return nv[ id ]; }
+uint32_t NvParams_GetDefault(uint8_t id) { return nv_def[ id ]; }
+static void Pin_PwrKey(int p) { (void)p; }
+static void Pin_RstKey(int p) { (void)p; }
+static void Fan_SetEnabled(int on) { fan_enabled = on; }
+static void Fan_SetDutyPercent(int d) { fan_duty = d; }
+static int32_t AHT20_Get_LastTempMilliCelsius(void) { return ambient_mc; }
+
+/* Same numbers as s_defaults[] in nv_params.c. */
+static void defaults_init(void)
+{
+    nv_def[ NV_SDM845_PRECHECK_TEMP_MILLIC ]      = 70000u;
+    nv_def[ NV_SDM845_PRECHECK_CLEAR_MILLIC ]     = 60000u;
+    nv_def[ NV_SDM845_PRECHECK_VALID_MIN_MILLIC ] = (uint32_t)( -20000 );
+    nv_def[ NV_SDM845_PRECHECK_VALID_MAX_MILLIC ] = 120000u;
+    nv_def[ NV_SDM845_PRECHECK_MAX_S ]            = 300u;
+}
+
+static void nv_reset_good(void)
+{
+    nv[ NV_SDM845_PRECHECK_TEMP_MILLIC ]      = 70000u;
+    nv[ NV_SDM845_PRECHECK_CLEAR_MILLIC ]     = 60000u;
+    nv[ NV_SDM845_PRECHECK_VALID_MIN_MILLIC ] = (uint32_t)( -20000 );
+    nv[ NV_SDM845_PRECHECK_VALID_MAX_MILLIC ] = 120000u;
+    nv[ NV_SDM845_PRECHECK_MAX_S ]            = 300u;
+}
+
+static void precheck_enter(Handler *h)
+{
+    fan_duty = 0;
+    h->Signal = QSM_SIGNAL_ENTRY;
+    h->NextState = NULL;
+    st_ThermalPrecheck_Cb(h);
+}
+
+/* One poll; returns 1 when the state machine moved on to POWER_ON_WAIT. */
+static int precheck_poll(Handler *h, int32_t amb)
+{
+    ambient_mc   = amb;
+    h->Signal    = SDM845_TIMEOUT;
+    h->NextState = NULL;
+    st_ThermalPrecheck_Cb(h);
+    return h->NextState == &stPowerOnWait;
+}
+''' + function(src, 'precheck_params_load') + function(src, 'st_ThermalPrecheck_Cb') + '''
+int main(void) {
+    Handler h;
+
+    defaults_init();
+    nv_reset_good();
+
+    /* 1. Cool board: boots on the first poll, never runs the fan. */
+    precheck_params_load();
+    precheck_enter(&h);
+    assert(fan_enabled == 1);
+    assert(precheck_poll(&h, 65000) == 1);
+    assert(fan_duty == 0);
+
+    /* 2. Hysteresis: 75 C starts cooling, 65 C is inside the band and keeps
+     *    cooling, exactly CLEAR releases. */
+    precheck_enter(&h);
+    assert(precheck_poll(&h, 75000) == 0);
+    assert(fan_duty == 100);
+    assert(s_boot.precheckCooling == 1u);
+    assert(precheck_poll(&h, 65000) == 0);
+    assert(precheck_poll(&h, 60000) == 1);
+
+    /* 3. clear > temp would pass instantly at 75 C; the loader must fall back
+     *    to the defaults (70/60) and therefore keep cooling. */
+    nv_reset_good();
+    nv[ NV_SDM845_PRECHECK_CLEAR_MILLIC ] = 80000u;
+    precheck_params_load();
+    precheck_enter(&h);
+    assert(precheck_poll(&h, 75000) == 0);
+    assert(fan_duty == 100);
+
+    /* 4. valid_min >= valid_max is a broken envelope: defaults again. */
+    nv_reset_good();
+    nv[ NV_SDM845_PRECHECK_VALID_MIN_MILLIC ] = 130000u;
+    precheck_params_load();
+    precheck_enter(&h);
+    assert(precheck_poll(&h, 75000) == 0);   /* default envelope: 75 C is hot */
+    assert(fan_duty == 100);
+
+    /* 5. max_s = 0 means "give up immediately" - not a state to boot from. */
+    nv_reset_good();
+    nv[ NV_SDM845_PRECHECK_MAX_S ] = 0u;
+    precheck_params_load();
+    precheck_enter(&h);
+    assert(precheck_poll(&h, 75000) == 0);   /* default 300 s still cooling */
+
+    /* 6. Fail open: 2 s timeout = two polls, so it cools once and then gives
+     *    up even though the sensor still says hot. A dead AHT20 must not brick
+     *    boot. (1 s would give up on the very first poll, before any cooling
+     *    happened - the counter is bumped before the timeout test.) */
+    nv_reset_good();
+    nv[ NV_SDM845_PRECHECK_MAX_S ] = 2u;
+    precheck_params_load();
+    precheck_enter(&h);
+    assert(precheck_poll(&h, 75000) == 0);
+    assert(precheck_poll(&h, 75000) == 1);
+    assert(s_boot.thermalReady == 1u);
+}
+'''
     src = read('Core/SRC/aht20_task.c')
     prefix = COMMON + '''
 typedef int qSM_Status_t;

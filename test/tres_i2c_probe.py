@@ -135,6 +135,12 @@ NV_PARAMS = [
     ("EN_OFF_PCT", "%", 1),    # anti-hiccup deadband: duty below this drops TEC_VEN
     ("TARGET_OFFSET", "mC", 1), # SIGNED +/-20000: real target = target + offset
                                 # (POSITIVE raises, NEGATIVE lowers)
+    # SDM845 boot precheck (runs before the SoC/TEC are powered)
+    ("PRECHECK_TEMP", "mC", 1),    # ambient above this: cool before boot
+    ("PRECHECK_CLEAR", "mC", 1),   # cool until ambient <= this
+    ("PRECHECK_VMIN", "mC", 1),    # lowest plausible AHT20 reading
+    ("PRECHECK_VMAX", "mC", 1),    # highest plausible AHT20 reading
+    ("PRECHECK_MAX_S", "s", 1),    # give up cooling after this many seconds
 ]
 
 # Slot name -> index, case-insensitive (e.g. "target_base", "TARGET_BASE").
@@ -152,6 +158,10 @@ NV_SIGNED_SLOTS = frozenset((
     "TEMP_VALID_MIN",
     "TEMP_VALID_MAX",
     "TARGET_OFFSET",
+    "PRECHECK_TEMP",
+    "PRECHECK_CLEAR",
+    "PRECHECK_VMIN",
+    "PRECHECK_VMAX",
 ))
 
 # Value windows the FIRMWARE enforces. tec_params_load() replaces an

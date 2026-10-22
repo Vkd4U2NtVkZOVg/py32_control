@@ -19,10 +19,11 @@
  *     PMIC_SETTLE --t_settle(3s)--> PWR_PRESS (retry loop)
  *
  * THERMAL_PRECHECK (first state): before powering the SoC/TEC, poll the AHT20
- * ambient temperature. If it exceeds SDM845_PRECHECK_TEMP_MILLIC (70 °C) run the
- * fan at full speed until it falls to SDM845_PRECHECK_CLEAR_MILLIC (60 °C), then
+ * ambient temperature. If it exceeds NV_SDM845_PRECHECK_TEMP_MILLIC (70 °C by
+ * default) run the fan at full speed until it falls to
+ * NV_SDM845_PRECHECK_CLEAR_MILLIC (60 °C), then
  * boot. An already-cool enclosure (<= 70 °C) boots straight away; an invalid
- * reading keeps waiting; after SDM845_PRECHECK_MAX_S the check fails open so a
+ * reading keeps waiting; after NV_SDM845_PRECHECK_MAX_S the check fails open so a
  * stuck sensor cannot permanently block boot. Passing it latches thermalReady,
  * which gates the TEC control task (TecControl).
  *
@@ -60,6 +61,7 @@
 #include "usart.h"
 #include "usart2_dma.h"
 #include "qport_py32.h"
+#include "nv_params.h"
 
 /*============================================================================*/
 /* Internal signal / timeout                                                  */
@@ -123,13 +125,56 @@ static void sdm845_stage_send_retry( void )
 
 /* Thermal precheck: before powering the SoC/TEC, cool the enclosure if the
  * AHT20 ambient temperature is too high. Fan runs full speed until the temp
- * falls below the clear threshold, then boot proceeds. */
-#define SDM845_PRECHECK_TEMP_MILLIC   (70000)   /* 70 °C: too hot to boot  */
-#define SDM845_PRECHECK_CLEAR_MILLIC  (60000)   /* 60 °C: cool enough      */
-#define SDM845_PRECHECK_VALID_MIN_MILLIC (-20000)
-#define SDM845_PRECHECK_VALID_MAX_MILLIC (120000)
-#define SDM845_PRECHECK_MAX_S         (300.0f)  /* give up cooling after 5 min */
+ * falls below the clear threshold, then boot proceeds.
+ *
+ * The thresholds are NVRAM slots (NV_SDM845_PRECHECK_*), loaded once in
+ * Sdm845_Boot_Init() - the precheck runs before anything else and never
+ * again, so there is nothing to live-reload. POLL_MS stays a macro: it sizes
+ * the QuarkTS timeout table below, which is static const, and AHT20 only
+ * produces a new sample every 10 s anyway. */
 #define SDM845_PRECHECK_POLL_MS       (1000u)   /* AHT20 samples every 10 s */
+
+/* Loaded copy of the precheck thresholds. Kept out of the callback so the
+ * relations are checked once, at init, instead of on every poll. */
+static int32_t  s_precheckTempMc;
+static int32_t  s_precheckClearMc;
+static int32_t  s_precheckValidMinMc;
+static int32_t  s_precheckValidMaxMc;
+static uint32_t s_precheckMaxS;
+
+/* Read the five thresholds and validate their relations. A record that breaks
+ * any of them is discarded as a whole and replaced by the factory defaults:
+ * with temp <= clear the precheck would either cool forever or pass on the
+ * first poll, and a half-correct set is harder to diagnose than a known one.
+ *
+ *   valid_min < clear < temp < valid_max,  1 <= max_s <= 3600
+ *
+ * The 3600 s ceiling is not a physical limit, it is a sanity bound: anything
+ * longer means the record was written with the wrong unit (ms instead of s)
+ * and would hold the board in precheck for an hour. */
+static void precheck_params_load( void )
+{
+    int32_t  lo    = (int32_t)NvParams_Get( NV_SDM845_PRECHECK_VALID_MIN_MILLIC );
+    int32_t  hi    = (int32_t)NvParams_Get( NV_SDM845_PRECHECK_VALID_MAX_MILLIC );
+    int32_t  clr   = (int32_t)NvParams_Get( NV_SDM845_PRECHECK_CLEAR_MILLIC );
+    int32_t  hot   = (int32_t)NvParams_Get( NV_SDM845_PRECHECK_TEMP_MILLIC );
+    uint32_t max_s = NvParams_Get( NV_SDM845_PRECHECK_MAX_S );
+
+    if ( ( lo >= hi ) || ( clr <= lo ) || ( hot <= clr ) || ( hot >= hi ) ||
+         ( max_s == 0u ) || ( max_s > 3600u ) ) {
+        lo    = (int32_t)NvParams_GetDefault( NV_SDM845_PRECHECK_VALID_MIN_MILLIC );
+        hi    = (int32_t)NvParams_GetDefault( NV_SDM845_PRECHECK_VALID_MAX_MILLIC );
+        clr   = (int32_t)NvParams_GetDefault( NV_SDM845_PRECHECK_CLEAR_MILLIC );
+        hot   = (int32_t)NvParams_GetDefault( NV_SDM845_PRECHECK_TEMP_MILLIC );
+        max_s = NvParams_GetDefault( NV_SDM845_PRECHECK_MAX_S );
+    }
+
+    s_precheckValidMinMc = lo;
+    s_precheckValidMaxMc = hi;
+    s_precheckClearMc    = clr;
+    s_precheckTempMc     = hot;
+    s_precheckMaxS       = max_s;
+}
 
 /*============================================================================*/
 /* Runtime data (per-machine singleton)                                        */
@@ -176,7 +221,7 @@ static void Pin_RstKey( uint8_t pressed )
  * Ambient > 70°C -> fan full speed and hold until it drops to <= 60°C (hysteresis
  * via the cooling flag), then boot. Ambient already <= 70°C -> boot straight
  * away (no need to cool). An invalid reading (AHT20 not measured yet, returns
- * INT32_MIN) keeps waiting. After SDM845_PRECHECK_MAX_S the check fails open so
+ * INT32_MIN) keeps waiting. After NV_SDM845_PRECHECK_MAX_S the check fails open so
  * a dead sensor cannot brick the device. */
 static qSM_Status_t st_ThermalPrecheck_Cb( qSM_Handler_t h )
 {
@@ -199,26 +244,26 @@ static qSM_Status_t st_ThermalPrecheck_Cb( qSM_Handler_t h )
             break;
         case SDM845_TIMEOUT:
             ambient_mc = AHT20_Get_LastTempMilliCelsius();
-            valid = ( ambient_mc >= SDM845_PRECHECK_VALID_MIN_MILLIC ) &&
-                    ( ambient_mc <= SDM845_PRECHECK_VALID_MAX_MILLIC );
+            valid = ( ambient_mc >= s_precheckValidMinMc ) &&
+                    ( ambient_mc <= s_precheckValidMaxMc );
             s_boot.precheckPolls++;
 
             proceed = 0u;
-            if ( valid && ( ambient_mc > SDM845_PRECHECK_TEMP_MILLIC ) ) {
+            if ( valid && ( ambient_mc > s_precheckTempMc ) ) {
                 s_boot.precheckCooling = 1u;   /* too hot: begin/keep cooling */
             }
             if ( s_boot.precheckCooling != 0u ) {
                 proceed = ( valid &&
-                            ( ambient_mc <= SDM845_PRECHECK_CLEAR_MILLIC ) ) ? 1u : 0u;
+                            ( ambient_mc <= s_precheckClearMc ) ) ? 1u : 0u;
             } else {
                 /* never exceeded the hot threshold: boot when not hot */
                 proceed = ( valid &&
-                            ( ambient_mc <= SDM845_PRECHECK_TEMP_MILLIC ) ) ? 1u : 0u;
+                            ( ambient_mc <= s_precheckTempMc ) ) ? 1u : 0u;
             }
 
             if ( s_boot.precheckPolls >=
-                 (uint16_t)( SDM845_PRECHECK_MAX_S * 1000.0f /
-                             (float)SDM845_PRECHECK_POLL_MS ) ) {
+                 (uint16_t)( ( s_precheckMaxS * 1000u ) /
+                             SDM845_PRECHECK_POLL_MS ) ) {
                 proceed = 1u;   /* fail open: do not block boot on a stuck sensor */
             }
 
@@ -625,6 +670,10 @@ static const qSM_TimeoutStateDefinition_t s_toSettle[] = {
 /*============================================================================*/
 void Sdm845_Boot_Init( void )
 {
+    /* NvParams_Init() runs earlier in main(), so the cache is already the
+     * validated FLASH image by the time we read it here. */
+    precheck_params_load();
+
     s_boot.stateId      = (uint8_t)SDM845_THERMAL_PRECHECK;
     s_boot.retryCount   = 0u;
     s_boot.booted       = 0u;

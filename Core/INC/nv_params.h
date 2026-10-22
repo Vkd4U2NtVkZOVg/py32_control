@@ -197,6 +197,22 @@ typedef enum {
                                             this slot can never cancel the
                                             heatsink derating.
                                             Out-of-range values fall back to 0.  */
+    /* --- SDM845 boot precheck ------------------------------------------------
+     * THERMAL_PRECHECK runs before the SoC/TEC are powered, so these are the
+     * only thresholds that matter while the board is still cold. They live in
+     * this table because there is exactly one NVRAM record, not because they
+     * are TEC parameters - the enum name is historical.
+     *
+     * The relations are validated in Sdm845_Boot_Init():
+     *     valid_min < clear < temp < valid_max,  max_s in 1..3600
+     * A record that breaks them falls back to the defaults as a whole: with
+     * temp <= clear the precheck would either cool forever or pass on the
+     * first poll, and neither is a state the operator can diagnose. */
+    NV_SDM845_PRECHECK_TEMP_MILLIC,    /**< ambient above this: cool first (m°C) */
+    NV_SDM845_PRECHECK_CLEAR_MILLIC,   /**< cool until ambient <= this (m°C)     */
+    NV_SDM845_PRECHECK_VALID_MIN_MILLIC, /**< lowest plausible AHT20 reading     */
+    NV_SDM845_PRECHECK_VALID_MAX_MILLIC, /**< highest plausible AHT20 reading    */
+    NV_SDM845_PRECHECK_MAX_S,          /**< give up cooling after this many s    */
     NV_PARAM_COUNT_MARKER,             /**< sentinel: MUST stay last. NVM_PARAM_COUNT
                                             is derived from it, so adding a slot
                                             is just adding a line above.         */
