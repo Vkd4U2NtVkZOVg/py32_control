@@ -12,8 +12,10 @@
  *     STAGE2/3/4/5_WAIT --timeout--> STRAP_FAIL (terminal, no reset)
  *
  * THERMAL_PRECHECK reads the AHT20 ambient temperature before powering anything:
- * if it exceeds SDM845_PRECHECK_TEMP_MILLIC the fan is run at full speed until
- * the temperature falls below SDM845_PRECHECK_CLEAR_MILLIC, then boot proceeds.
+ * if it exceeds NV_SDM845_PRECHECK_TEMP_MILLIC the fan is run at full speed
+ * until the temperature falls below NV_SDM845_PRECHECK_CLEAR_MILLIC, then boot
+ * proceeds. Both thresholds, the valid range and the give-up timeout are NVRAM
+ * slots (nv_params.h), loaded once in Sdm845_Boot_Init().
  *
  * STAGE3/4/5 drive the login + amixer command chain over TX DMA
  * (usart2_dma.h); STAGE3 entry routes the SoC RX line to the PY32 TX via the
@@ -23,7 +25,7 @@
  * (USART2_SetTxSource(USART2_TXSRC_CH343)).
  *
  * GPIO mapping (gpio.h): PWRKEY = MIX3_BOOTKEY (PB7), RST_KEY = MIX3_RST (PB8).
- * Boot success is decided by sdm845_detect (banner "Loader Build Info" matched
+ * Boot success is decided by sdm845_detect (banner "UEFI Start" matched
  * AND line idle for the required window).
  */
 #ifndef __SDM845_BOOT_H__
@@ -40,7 +42,7 @@ typedef enum {
     SDM845_THERMAL_PRECHECK = 0,  /**< first: AHT20 temp check, fan cooldown if hot */
     SDM845_POWER_ON_WAIT = 1,
     SDM845_PWR_PRESS = 2,
-    SDM845_BOOT_CHECK = 3,      /**< stage 1: wait for "Loader Build Info"         */
+    SDM845_BOOT_CHECK = 3,      /**< stage 1: wait for "UEFI Start"         */
     SDM845_STAGE2_WAIT = 4,     /**< stage 2: wait for "login" (Linux user space)  */
     SDM845_STAGE3_WAIT = 5,     /**< stage 3: send account, wait "Password:" prompt */
     SDM845_STAGE4_WAIT = 6,     /**< stage 4: send password, wait "Welcome to AGNOS" */

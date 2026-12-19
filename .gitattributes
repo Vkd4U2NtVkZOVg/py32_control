@@ -1,0 +1,8 @@
+# Python entry points carry a shebang and are executed on Linux/macOS. A CRLF
+# checkout turns "#!/usr/bin/env python3" into "python3\r", which execve cannot
+# resolve ("No such file or directory"), and /usr/bin/env then suggests -S.
+# Force LF for every script regardless of the platform's core.autocrlf setting.
+*.py text eol=lf
+
+# Shell entry points, if any are added later, have the same constraint.
+*.sh text eol=lf

@@ -41,3 +41,19 @@ test/*.patch
 
 # ==== Vendor datasheets / reference docs are local-only, not for the repo ====
 datasheet/
+
+# ==== Local host-compiler probes and one-off analysis scripts ====
+# .hostcc/ holds the gcc-CLI -> MSVC wrapper, the shim header and throwaway
+# probe binaries used to run the host tests on a box without gcc. Machine
+# state, not source: keep it out of the tree.
+.hostcc/
+
+# ==== AI assistant working data (project memory, session state) ====
+# Written by the assistant, not by a human; not part of the firmware. Promote
+# anything worth keeping into WORKLOG_CURRENT.md or git add -f it explicitly.
+.workbuddy-ai/
+
+# ==== Local scratch that is not firmware ====
+# linkbench.py is a TCP link benchmark for the model link, unrelated to this
+# board; it only ever lived in the repo root by accident.
+linkbench.py

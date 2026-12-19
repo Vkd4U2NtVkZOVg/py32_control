@@ -6,7 +6,7 @@
  *
  *     [*] --> THERMAL_PRECHECK --ambient ok--> POWER_ON_WAIT --t_pwup(100ms)--> PWR_PRESS
  *     PWR_PRESS --t_hold(3s)--> BOOT_CHECK
- *     BOOT_CHECK --stage1 "Loader Build Info"--> STAGE2_WAIT
+ *     BOOT_CHECK --stage1 "UEFI Start"--> STAGE2_WAIT
  *     BOOT_CHECK --15s 无响应 & retry<MAX--> BOOT_RESET
  *     BOOT_CHECK --15s 无响应 & retry>=MAX--> STRAP_FAIL (terminal)
  *     STAGE2_WAIT --stage2 "login" + idle--> STAGE3_WAIT
@@ -19,10 +19,11 @@
  *     PMIC_SETTLE --t_settle(3s)--> PWR_PRESS (retry loop)
  *
  * THERMAL_PRECHECK (first state): before powering the SoC/TEC, poll the AHT20
- * ambient temperature. If it exceeds SDM845_PRECHECK_TEMP_MILLIC (70 °C) run the
- * fan at full speed until it falls to SDM845_PRECHECK_CLEAR_MILLIC (60 °C), then
+ * ambient temperature. If it exceeds NV_SDM845_PRECHECK_TEMP_MILLIC (70 °C by
+ * default) run the fan at full speed until it falls to
+ * NV_SDM845_PRECHECK_CLEAR_MILLIC (60 °C), then
  * boot. An already-cool enclosure (<= 70 °C) boots straight away; an invalid
- * reading keeps waiting; after SDM845_PRECHECK_MAX_S the check fails open so a
+ * reading keeps waiting; after NV_SDM845_PRECHECK_MAX_S the check fails open so a
  * stuck sensor cannot permanently block boot. Passing it latches thermalReady,
  * which gates the TEC control task (TecControl).
  *
@@ -35,7 +36,7 @@
  * CH343 (USART2_SetTxSource(CH343)) — the PY32-TX window is exactly stage3..5.
  *
  * GPIO: PWRKEY = MIX3_BOOTKEY (PB7), RST_KEY = MIX3_RST (PB8), low = pressed.
- * Stage 1 ("Loader Build Info") proves the bootloader is alive; stage 2
+ * Stage 1 ("UEFI Start") proves the bootloader is alive; stage 2
  * ("login") proves Linux user space came up; stages 3-5 prove the PY32 can
  * actually drive the SoC shell. A loader without a login points at a
  * kernel/init hang -> targeted retry.
@@ -60,6 +61,7 @@
 #include "usart.h"
 #include "usart2_dma.h"
 #include "qport_py32.h"
+#include "nv_params.h"
 
 /*============================================================================*/
 /* Internal signal / timeout                                                  */
@@ -84,7 +86,7 @@
 /* Post-login command chain (sent once per STAGE entry over TX DMA). */
 static const char SDM845_CMD_ACCOUNT[] = "comma\r\n";                 /* stage 3 */
 static const char SDM845_CMD_PASSWORD[] = "comma\r\n";                /* stage 4 */
-static const char SDM845_CMD_AMIXER[] = "\r\n\r\namixer set PCM 100%\r\n\r\n\r\n";    /* stage 5 */
+static const char SDM845_CMD_AMIXER[] = "\r\n\r\nsudo amixer set PCM 100%\r\n\r\n\r\n";    /* stage 5 */
 
 /*============================================================================*/
 /* TX queue: one command pending at a time. A send rejected by TxBusy() is    */
@@ -123,13 +125,56 @@ static void sdm845_stage_send_retry( void )
 
 /* Thermal precheck: before powering the SoC/TEC, cool the enclosure if the
  * AHT20 ambient temperature is too high. Fan runs full speed until the temp
- * falls below the clear threshold, then boot proceeds. */
-#define SDM845_PRECHECK_TEMP_MILLIC   (70000)   /* 70 °C: too hot to boot  */
-#define SDM845_PRECHECK_CLEAR_MILLIC  (60000)   /* 60 °C: cool enough      */
-#define SDM845_PRECHECK_VALID_MIN_MILLIC (-20000)
-#define SDM845_PRECHECK_VALID_MAX_MILLIC (120000)
-#define SDM845_PRECHECK_MAX_S         (300.0f)  /* give up cooling after 5 min */
+ * falls below the clear threshold, then boot proceeds.
+ *
+ * The thresholds are NVRAM slots (NV_SDM845_PRECHECK_*), loaded once in
+ * Sdm845_Boot_Init() - the precheck runs before anything else and never
+ * again, so there is nothing to live-reload. POLL_MS stays a macro: it sizes
+ * the QuarkTS timeout table below, which is static const, and AHT20 only
+ * produces a new sample every 10 s anyway. */
 #define SDM845_PRECHECK_POLL_MS       (1000u)   /* AHT20 samples every 10 s */
+
+/* Loaded copy of the precheck thresholds. Kept out of the callback so the
+ * relations are checked once, at init, instead of on every poll. */
+static int32_t  s_precheckTempMc;
+static int32_t  s_precheckClearMc;
+static int32_t  s_precheckValidMinMc;
+static int32_t  s_precheckValidMaxMc;
+static uint32_t s_precheckMaxS;
+
+/* Read the five thresholds and validate their relations. A record that breaks
+ * any of them is discarded as a whole and replaced by the factory defaults:
+ * with temp <= clear the precheck would either cool forever or pass on the
+ * first poll, and a half-correct set is harder to diagnose than a known one.
+ *
+ *   valid_min < clear < temp < valid_max,  1 <= max_s <= 3600
+ *
+ * The 3600 s ceiling is not a physical limit, it is a sanity bound: anything
+ * longer means the record was written with the wrong unit (ms instead of s)
+ * and would hold the board in precheck for an hour. */
+static void precheck_params_load( void )
+{
+    int32_t  lo    = (int32_t)NvParams_Get( NV_SDM845_PRECHECK_VALID_MIN_MILLIC );
+    int32_t  hi    = (int32_t)NvParams_Get( NV_SDM845_PRECHECK_VALID_MAX_MILLIC );
+    int32_t  clr   = (int32_t)NvParams_Get( NV_SDM845_PRECHECK_CLEAR_MILLIC );
+    int32_t  hot   = (int32_t)NvParams_Get( NV_SDM845_PRECHECK_TEMP_MILLIC );
+    uint32_t max_s = NvParams_Get( NV_SDM845_PRECHECK_MAX_S );
+
+    if ( ( lo >= hi ) || ( clr <= lo ) || ( hot <= clr ) || ( hot >= hi ) ||
+         ( max_s == 0u ) || ( max_s > 3600u ) ) {
+        lo    = (int32_t)NvParams_GetDefault( NV_SDM845_PRECHECK_VALID_MIN_MILLIC );
+        hi    = (int32_t)NvParams_GetDefault( NV_SDM845_PRECHECK_VALID_MAX_MILLIC );
+        clr   = (int32_t)NvParams_GetDefault( NV_SDM845_PRECHECK_CLEAR_MILLIC );
+        hot   = (int32_t)NvParams_GetDefault( NV_SDM845_PRECHECK_TEMP_MILLIC );
+        max_s = NvParams_GetDefault( NV_SDM845_PRECHECK_MAX_S );
+    }
+
+    s_precheckValidMinMc = lo;
+    s_precheckValidMaxMc = hi;
+    s_precheckClearMc    = clr;
+    s_precheckTempMc     = hot;
+    s_precheckMaxS       = max_s;
+}
 
 /*============================================================================*/
 /* Runtime data (per-machine singleton)                                        */
@@ -176,7 +221,7 @@ static void Pin_RstKey( uint8_t pressed )
  * Ambient > 70°C -> fan full speed and hold until it drops to <= 60°C (hysteresis
  * via the cooling flag), then boot. Ambient already <= 70°C -> boot straight
  * away (no need to cool). An invalid reading (AHT20 not measured yet, returns
- * INT32_MIN) keeps waiting. After SDM845_PRECHECK_MAX_S the check fails open so
+ * INT32_MIN) keeps waiting. After NV_SDM845_PRECHECK_MAX_S the check fails open so
  * a dead sensor cannot brick the device. */
 static qSM_Status_t st_ThermalPrecheck_Cb( qSM_Handler_t h )
 {
@@ -191,48 +236,55 @@ static qSM_Status_t st_ThermalPrecheck_Cb( qSM_Handler_t h )
             s_boot.precheckCooling = 0u;
             Pin_PwrKey( 0u );
             Pin_RstKey( 0u );
-            /* The precheck needs the fan at full speed to cool the enclosure
-             * BEFORE the SoC/TEC start, but Fan_Init() hands the PWM channel
-             * to the SDM845 by default - so take ownership here, or the
-             * Fan_SetDutyPercent(100) in the TIMEOUT branch would write a
-             * channel the SoC still owns (a no-op). The TEC loop's own
-             * Fan_SetEnabled(1) on first enable is then a redundant but
-             * harmless backstop. */
+            /* Power-up cooling is unconditional: the fan runs at 100 % from
+             * the first cycle of the precheck, whatever the ambient reading
+             * says - the reading only decides WHEN the precheck may pass.
+             * Protection-style immediate write: the soft ramp belongs to the
+             * TEC loop's normal fan control, and this demand must not wait
+             * for it. While the precheck is pending the TEC loop returns at
+             * its thermal gate before touching the fan, so nothing lowers
+             * this duty until the state machine leaves for POWER_ON_WAIT. */
             Fan_SetEnabled( 1u );
+            Fan_SetDutyPercentImmediate( 100u );
             break;
         case SDM845_TIMEOUT:
             ambient_mc = AHT20_Get_LastTempMilliCelsius();
-            valid = ( ambient_mc >= SDM845_PRECHECK_VALID_MIN_MILLIC ) &&
-                    ( ambient_mc <= SDM845_PRECHECK_VALID_MAX_MILLIC );
+            valid = ( ambient_mc >= s_precheckValidMinMc ) &&
+                    ( ambient_mc <= s_precheckValidMaxMc );
             s_boot.precheckPolls++;
 
             proceed = 0u;
-            if ( valid && ( ambient_mc > SDM845_PRECHECK_TEMP_MILLIC ) ) {
+            if ( valid && ( ambient_mc > s_precheckTempMc ) ) {
                 s_boot.precheckCooling = 1u;   /* too hot: begin/keep cooling */
             }
             if ( s_boot.precheckCooling != 0u ) {
                 proceed = ( valid &&
-                            ( ambient_mc <= SDM845_PRECHECK_CLEAR_MILLIC ) ) ? 1u : 0u;
+                            ( ambient_mc <= s_precheckClearMc ) ) ? 1u : 0u;
             } else {
                 /* never exceeded the hot threshold: boot when not hot */
                 proceed = ( valid &&
-                            ( ambient_mc <= SDM845_PRECHECK_TEMP_MILLIC ) ) ? 1u : 0u;
+                            ( ambient_mc <= s_precheckTempMc ) ) ? 1u : 0u;
             }
 
             if ( s_boot.precheckPolls >=
-                 (uint16_t)( SDM845_PRECHECK_MAX_S * 1000.0f /
-                             (float)SDM845_PRECHECK_POLL_MS ) ) {
+                 (uint16_t)( ( s_precheckMaxS * 1000u ) /
+                             SDM845_PRECHECK_POLL_MS ) ) {
                 proceed = 1u;   /* fail open: do not block boot on a stuck sensor */
             }
 
             if ( proceed != 0u ) {
                 s_boot.thermalReady = 1u;
-                Fan_SetDutyPercent( 0u );     /* cooled: hand fan to TEC loop */
+                /* Precheck passed (temperature is at/below the safe
+                 * threshold): drop the fan STRAIGHT to the base airflow - no
+                 * slow ramp-down from the precheck's 100 %. The duty floor
+                 * published by TecControl_Init() IS NV_TEC_FAN_DUTY_BASE, so
+                 * the floor getter is the base percentage. The TEC loop's
+                 * hot-side ramp (Fan_SetDutyPercent) takes over from this
+                 * value on its next cycle and only raises it when the hot
+                 * side is above the ramp start. */
+                Fan_SetDutyPercentImmediate( Fan_GetMinDutyPercent() );
                 h->NextState = &stPowerOnWait;
                 return qSM_STATUS_SIGNAL_HANDLED;
-            }
-            if ( s_boot.precheckCooling != 0u ) {
-                Fan_SetDutyPercent( 100u );   /* still hot: keep cooling */
             }
             break;
         default:
@@ -314,7 +366,8 @@ static qSM_Status_t st_BootCheck_Cb( qSM_Handler_t h )
              * latch comes from the RX ISR and can fire in the same gap the
              * timeout expires - a poll-only check would lose that race and
              * reset a just-booted loader. */
-            if ( Sdm845_Detect_IsStage1Seen() != 0u ) {
+            if ( Sdm845_Detect_IsStage1Seen() != 0u ||
+                 LL_GPIO_IsInputPinSet( SOM_BOOTED_Port, SOM_BOOTED_Pin ) != 0u ) {
                 h->NextState = &stStage2Wait;
                 return qSM_STATUS_SIGNAL_HANDLED;
             }
@@ -325,9 +378,12 @@ static qSM_Status_t st_BootCheck_Cb( qSM_Handler_t h )
             }
             return qSM_STATUS_SIGNAL_HANDLED;
         default:
-            /* Periodic poll: stage 1 (loader banner) takes priority over the
-             * 15 s timeout; stage 2 (login) is handled by STAGE2_WAIT. */
-            if ( Sdm845_Detect_IsStage1Seen() != 0u ) {
+            /* Periodic poll: stage 1 (loader banner OR the SoC's own
+             * SOM_BOOTED line - the same condition as the timeout branch)
+             * takes priority over the 15 s timeout; stage 2 (login) is
+             * handled by STAGE2_WAIT. */
+            if ( ( Sdm845_Detect_IsStage1Seen() != 0u ) ||
+                 ( LL_GPIO_IsInputPinSet( SOM_BOOTED_Port, SOM_BOOTED_Pin ) != 0u ) ) {
                 h->NextState = &stStage2Wait;
                 return qSM_STATUS_SIGNAL_HANDLED;
             }
@@ -539,7 +595,18 @@ static qSM_Status_t st_PmicSettle_Cb( qSM_Handler_t h )
     return qSM_STATUS_EXIT_SUCCESS;
 }
 
-/* STRAP_FAIL: all released, halt (terminal). */
+/* STRAP_FAIL: all released, halt (terminal).
+ *
+ * The heatsink fan is deliberately NOT commanded here. It has exactly one
+ * owner - the TEC control loop - which keeps running in this state
+ * (thermalReady stays latched) and ramps the fan from the hot-side
+ * temperature. The previous "hold 100 %" write could not deliver what it
+ * claimed: it went through Fan_SetDutyPercent()'s slew limiter (then 30 %/s,
+ * now 2 %/s), so at the 500 ms control period it moved the duty by a step
+ * and the next TEC cycle pulled it straight back to the ramp value - a
+ * visible one-cycle blip and nothing else. A protection path that really needs full airflow uses
+ * tec_fan_force(); a terminal state that expects the loop to keep regulating
+ * must simply stay out of the loop's way. */
 static qSM_Status_t st_StrapFail_Cb( qSM_Handler_t h )
 {
     switch ( h->Signal ) {
@@ -548,6 +615,9 @@ static qSM_Status_t st_StrapFail_Cb( qSM_Handler_t h )
             Pin_PwrKey( 0u );             /* release */
             Pin_RstKey( 0u );             /* release */
             USART2_SetTxSource( USART2_TXSRC_CH343 );  /* end the TX window */
+            /* Idempotent backstop only (Fan_Init already enabled the
+             * channel): it sets a flag, it does not touch the pin. */
+            Fan_SetEnabled( 1u );
             break;
         default:
             break;
@@ -606,6 +676,10 @@ static const qSM_TimeoutStateDefinition_t s_toSettle[] = {
 /*============================================================================*/
 void Sdm845_Boot_Init( void )
 {
+    /* NvParams_Init() runs earlier in main(), so the cache is already the
+     * validated FLASH image by the time we read it here. */
+    precheck_params_load();
+
     s_boot.stateId      = (uint8_t)SDM845_THERMAL_PRECHECK;
     s_boot.retryCount   = 0u;
     s_boot.booted       = 0u;

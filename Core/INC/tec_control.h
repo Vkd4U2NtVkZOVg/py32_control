@@ -16,7 +16,7 @@
  *     term only - the former TEC-current term was removed (positive feedback,
  *     loop gain >1 inside the FF band); TEC current is protection-only now
  *   - Fault protection: overtemp full-speed/shutdown, overcurrent cutoff,
- *     fan fault alarm, dew-point hard cut + independent condensation floor,
+ *     fan fault alarm, dew-point minimum-output hold + target floor,
  *     EN anti-hiccup deadband (deep light load drops TEC_VEN)
  *
  * All tunable parameters (PID gains, targets, thresholds, DAC window, fan ramp,
@@ -24,6 +24,18 @@
  * TecControl_Init() time - there are no tunable macros. Edit them over the I2C
  * parameter window (0x40.., see tres_i2c_slave.h) and save, or via the host
  * command SAVE_PARAMS.
+ *
+ * A change made over that window takes effect from the NEXT control cycle: the
+ * task watches NvParams_GetCacheGeneration() and re-reads the table whenever it
+ * moves, so no reboot is needed. Two values are deliberately exempt and stay at
+ * their boot-time setting until the MCU is restarted:
+ *   - NV_TEC_CONTROL_PERIOD_MS - it defines the running QuarkTS schedule and
+ *     normalizes the PID's ki/kd, so it cannot follow a mid-run write;
+ *   - NV_TEC_PID_*_Q16 - applied when the gain VALUES change, because
+ *     re-applying them clears the PID integrator and history. A write to any
+ *     other slot does not disturb the controller.
+ * PID gains edited over the window are therefore picked up live (with a
+ * deliberate integrator reset); the control period needs a reboot.
  *
  * Dependencies (already implemented):
  *   - AHT20_Get_LastTempMilliCelsius() - environment temperature
@@ -54,12 +66,31 @@ extern "C" {
 #define TEC_ALARM_FAN_FAULT         0x08  /* fan RPM < min with duty > min     */
 #define TEC_ALARM_THERMAL_WAIT      0x10  /* ambient precheck: TEC held off    */
 #define TEC_ALARM_DEWPOINT          0x20  /* cold side < dew point + margin,
-                                             TEC drive cut to avoid condensation */
+                                             minimum cooling held (not a condensation guarantee) */
 #define TEC_ALARM_DAC_FAULT         0x40  /* MCP4725 write failed: commanded duty
                                              not applied (mis-actuation)        */
 #define TEC_ALARM_SENSOR            0x80  /* temperature/current source invalid:
                                              NTC open/short, ADC timeout - TEC
                                              driven to a safe state               */
+
+/* Bench/build switch: compile out the tachometer stall detection entirely.
+ * When no fan is fitted (bench bring-up, no tach pulses -> RPM always 0),
+ * the stall logic would latch TEC_ALARM_FAN_FAULT and the sustained-stall
+ * interlock would permanently block the first-enable path. Set to 0 to
+ * disable FAN_FAULT detection, the stall cut and the spool-up grace timer;
+ * the fan PWM itself (hot-side ramp) is unaffected.
+ *
+ * Default 0: this build checks fan health outside the firmware. Enabling the
+ * interlock without a tach wired makes RPM read 0 forever, which latches
+ * FAN_FAULT and holds the TEC off permanently (the clear condition needs
+ * RPM >= NV_TEC_FAN_MIN_RPM, which never arrives). Set to 1 on a board with a
+ * tach, after confirming the 30 % duty speed clears NV_TEC_FAN_MIN_RPM. */
+#ifndef TEC_FAN_FAULT_ENABLE
+#define TEC_FAN_FAULT_ENABLE        (0u)
+#endif
+#if (TEC_FAN_FAULT_ENABLE != 0) && (TEC_FAN_FAULT_ENABLE != 1)
+#error "TEC_FAN_FAULT_ENABLE must be 0 or 1"
+#endif
 
 /**
  * @brief Initialize the TEC control task.
@@ -93,6 +124,18 @@ void TecControl_ClearAlarm(void);
  * @return Last duty written to the MCP4725 this control cycle.
  */
 uint8_t TecControl_GetDacPercent(void);
+
+/**
+ * @brief Last hot-side (heatsink) temperature measured by the TEC task.
+ * @return Temperature in milli-degC; 0 before the first control cycle.
+ */
+int32_t TecControl_GetHotMilliCelsius(void);
+
+/**
+ * @brief Last cold-side (controlled device) temperature measured by the TEC task.
+ * @return Temperature in milli-degC; 0 before the first control cycle.
+ */
+int32_t TecControl_GetColdMilliCelsius(void);
 
 #ifdef __cplusplus
 }

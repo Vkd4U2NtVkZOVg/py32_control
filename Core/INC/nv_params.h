@@ -41,7 +41,7 @@
  *   NvParams_Save();                    // persist the RAM cache to FLASH
  *
  * The I2C slave exposes every slot as a 4-byte big-endian window at
- * 0x40..0xC3 (tres_i2c_slave.h), plus SAVE_PARAMS / DEFAULT_PARAMS commands.
+ * 0x0100 + 4*n (tres_i2c_slave.h), plus SAVE_PARAMS / DEFAULT_PARAMS / RELOAD_PARAMS commands.
  */
 #ifndef __NV_PARAMS_H__
 #define __NV_PARAMS_H__
@@ -60,10 +60,39 @@ extern "C" {
 /* Q16 fixed-point scale for float parameters stored as uint32. */
 #define NVM_Q16_SCALE        (65536.0f)
 
+/* ---------------------------------------------------------------------------
+ * Range helpers for parameter validation.
+ *
+ * Every operand is evaluated once per comparison, so pass plain variables or
+ * literals - never an expression with side effects. Both bounds are
+ * inclusive, which is how every window in this firmware is specified
+ * (a duty of exactly 100 % and a duty of exactly 0 % are both legal).
+ *
+ * Used by the loaders that turn a corrupt slot back into its factory default
+ * (tec_params_load, precheck_params_load); keeping the predicate in one place
+ * makes "is this value inside the window" read the same everywhere instead of
+ * being spelled out as a different permutation of < and || in each block.
+ * ------------------------------------------------------------------------- */
+#define IN_RANGE( v, lo, hi )       ( ( (v) >= (lo) ) && ( (v) <= (hi) ) )
+#define OUTSIDE_RANGE( v, lo, hi )  ( ( (v) < (lo) ) || ( (v) > (hi) ) )
+#define IS_PERCENT( v )             IN_RANGE( (v), 0, 100 )
+
 /**
  * @brief TEC parameter slots (also the I2C window slot index: slot n lives at
- *        register 0x40 + 4*n, big-endian). Do not reorder once deployed; bump
+ *        register 0x0100 + 4*n, big-endian). Do not reorder once deployed; bump
  *        NVM_VERSION instead on a layout change.
+ *
+ * SIGN CONVENTION: every slot is transferred as a 4-byte UNSIGNED big-endian
+ * word, but the milli-degree temperature slots are SIGNED int32 inside the
+ * firmware and are carried as two's complement on the wire (the firmware
+ * casts the uint32 back to int32). A host must reinterpret those slots as
+ * signed: reading TEMP_VALID_MIN's default 0xFFFFB1E0 as 4294947296 instead
+ * of -20000 is the classic mistake. The affected slots are TARGET_BASE,
+ * TEMP_VALID_MIN, TEMP_VALID_MAX and TARGET_OFFSET - the middle two hold
+ * negative temperatures by definition, TARGET_BASE is signed for symmetry,
+ * and TARGET_OFFSET is a signed +/-20 C correction (positive raises the
+ * target, negative lowers it).
+ * test/tres_i2c_probe.py keeps the matching NV_SIGNED_SLOTS list.
  */
 typedef enum {
     NV_TEC_PID_KP_Q16 = 0u,            /**< PID P gain (Q16): %out per m°C      */
@@ -73,7 +102,19 @@ typedef enum {
     NV_TEC_PID_KD_Q16,                 /**< PID D gain (Q16): %out per m°C per
                                             SECOND (scaled by loop period_s
                                             inside TecPid_Init)                  */
-    NV_TEC_TARGET_BASE_MILLIC,         /**< base TEC target, milli-degC         */
+    NV_TEC_TARGET_BASE_MILLIC,         /**< base TEC target, milli-degC.
+                                            0 is a MODE SELECTOR, not a
+                                            temperature: it selects "track the
+                                            dew point", where the target IS the
+                                            dew-point floor (dew + margin) and
+                                            the environment/SoC compensations
+                                            are not applied. Any other value is
+                                            the normal fixed target (with those
+                                            compensations). In both modes
+                                            TARGET_OFFSET is subtracted after
+                                            the floor, so a non-zero offset
+                                            takes the target below the dew
+                                            floor by design.                      */
     NV_TEC_HOT_OVERTEMP_MILLIC,        /**< hot > this: fan full speed (m°C)    */
     NV_TEC_HOT_DANGER_MILLIC,          /**< hot > this: TEC off + fan 100 (m°C) */
     NV_TEC_CURRENT_FEEDFORWARD_MA,     /**< DEPRECATED/RESERVED: the current-
@@ -150,11 +191,45 @@ typedef enum {
                                             drops TEC_VEN (the DCDC EN) instead
                                             of driving VOUT into the TPS565201
                                             UVP-hiccup region (inductor whine).
-                                            Re-enable at off + TEC_EN_HYST_PCT
-                                            (fixed 4 %, tec_control.c). Default
-                                            8 % ~= 0.5 V on the 6 V TEC; bench-
-                                            calibrate to the measured hiccup
-                                            boundary.                           */
+                                            The SAME value is also the re-enable
+                                            threshold (no fixed hysteresis).
+                                            Default 8 % ~= 0.5 V on the 6 V TEC;
+                                            bench-calibrate the boundary.        */
+    NV_TEC_TARGET_OFFSET_MILLIC,       /**< fixed cold-target offset, milli-degC.
+                                            SIGNED, default 0, valid
+                                            -20000..+20000
+                                            (TEC_TARGET_OFFSET_MAX_MILLIC).
+                                            Plain arithmetic on the setpoint:
+                                                real target = target + offset
+                                            so +5000 on a 25000 target controls
+                                            at 30000, and -5000 at 20000.
+                                            POSITIVE RAISES the cold-side target,
+                                            NEGATIVE LOWERS it. Only a negative
+                                            value can cross below the dew-point
+                                            floor; the 20 C cap bounds that
+                                            excursion.
+                                            Applied AFTER the dew-point floor in
+                                            both target modes; the hot-side
+                                            foldback lift is added after it, so
+                                            this slot can never cancel the
+                                            heatsink derating.
+                                            Out-of-range values fall back to 0.  */
+    /* --- SDM845 boot precheck ------------------------------------------------
+     * THERMAL_PRECHECK runs before the SoC/TEC are powered, so these are the
+     * only thresholds that matter while the board is still cold. They live in
+     * this table because there is exactly one NVRAM record, not because they
+     * are TEC parameters - the enum name is historical.
+     *
+     * The relations are validated in Sdm845_Boot_Init():
+     *     valid_min < clear < temp < valid_max,  max_s in 1..3600
+     * A record that breaks them falls back to the defaults as a whole: with
+     * temp <= clear the precheck would either cool forever or pass on the
+     * first poll, and neither is a state the operator can diagnose. */
+    NV_SDM845_PRECHECK_TEMP_MILLIC,    /**< ambient above this: cool first (m°C) */
+    NV_SDM845_PRECHECK_CLEAR_MILLIC,   /**< cool until ambient <= this (m°C)     */
+    NV_SDM845_PRECHECK_VALID_MIN_MILLIC, /**< lowest plausible AHT20 reading     */
+    NV_SDM845_PRECHECK_VALID_MAX_MILLIC, /**< highest plausible AHT20 reading    */
+    NV_SDM845_PRECHECK_MAX_S,          /**< give up cooling after this many s    */
     NV_PARAM_COUNT_MARKER,             /**< sentinel: MUST stay last. NVM_PARAM_COUNT
                                             is derived from it, so adding a slot
                                             is just adding a line above.         */
@@ -162,12 +237,14 @@ typedef enum {
 
 /**
  * @brief Load the parameter cache from FLASH at power-up. Validates both
- *        slots (magic, version, CRC) and takes the newest good one (higher
- *        seq); if neither slot holds a valid block, fills the cache with
+ *        slots (magic, version, CRC) and takes the newest good one (wrap-aware
+ *        seq, preferring protected v5 over legacy v4); if neither slot holds a valid block, fills the cache with
  *        the firmware defaults and persists them to FLASH immediately
  *        (so the store is valid on every later power-up).
  */
 void  NvParams_Init(void);
+/* Reload saved FLASH into RAM; 0 on success, cache unchanged on failure. */
+int NvParams_Reload(void);
 
 /**
  * @brief Read a parameter from the RAM cache.
@@ -193,6 +270,24 @@ uint32_t NvParams_GetDefault(uint8_t id);
  * @param val Value to store.
  */
 void NvParams_Set(uint8_t id, uint32_t val);
+
+/**
+ * @brief Monotonic generation counter for the RAM cache.
+ *
+ * Bumped by every path that changes the cache: #NvParams_Set, a successful
+ * #NvParams_Reload, #NvParams_RestoreDefaults and the power-up default fill.
+ * A consumer that snapshots parameter values at init (for example the TEC
+ * control task, which copies the whole table once) compares this against its
+ * own copy to detect that the values it is using are stale, then reloads.
+ *
+ * Only equality matters - treat it as "changed / unchanged", never as an
+ * ordering or a timestamp. Safe to call from task context even though
+ * #NvParams_Set may run in an ISR: a lost update at worst delays a consumer's
+ * reload by one of its own cycles.
+ *
+ * @return The current cache generation.
+ */
+uint32_t NvParams_GetCacheGeneration(void);
 
 /**
  * @brief Persist the RAM cache to FLASH: erase and program the slot that

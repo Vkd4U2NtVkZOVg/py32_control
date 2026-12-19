@@ -12,7 +12,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
-parser.add_argument('--cc', default='cc')
+parser.add_argument('--cc', nargs='+', default=['gcc'])
 parser.add_argument('--syntax-only', action='store_true')
 args = parser.parse_args()
 control = (root/'Core/SRC/tec_control.c').read_text(encoding='utf-8')
@@ -38,6 +38,10 @@ typedef int MCP4725_Status_t;
 #define MCP4725_OK 0
 #define MCP4725_VDD_MV 3300
 #define LL_ADC_CHANNEL_6 0   /* stubbed adc1_convert ignores the channel */
+/* adc.c's calibration-failure latch. It is defined outside the slice of adc.c
+ * that this harness compiles (Studio_ADC1_ReadCurrentMilliamp ..
+ * ReadHotMilliCelsius), so the harness owns it. 0 = calibrated. */
+static uint8_t s_calib_failed;
 #define GPIOA 0
 #define TEC_VEN_Pin 0
 #define qLowest_Priority 0
@@ -46,25 +50,39 @@ typedef int MCP4725_Status_t;
 static int32_t cold = 45000;
 static uint32_t rpm = 1000;
 static int fail_dac, demand = 50;
+static int32_t hot = 35000, dew = 10000;
+static float tracked_output;
+static float pid_measure;    /* cold sample fed to TecPid_Update (EMA-smoothed) */
+static uint8_t adc_ok = 1, fan_duty_seen, fan_enabled, fan_min_duty;
+static uint16_t adc_code = 0;
+static uint16_t dac_mv;      /* last mV handed to the DAC (forced writes too) */
+static unsigned dac_writes;  /* DAC bus transactions (attempts)              */
+static uint32_t params[NVM_PARAM_COUNT];
+static uint32_t nv_cache_gen;   /* stands in for NvParams_GetCacheGeneration() */
 static float reset_measure;
-static unsigned enable_edges;
+static unsigned enable_edges, tach_reads, pid_inits;
 static void LL_GPIO_SetOutputPin(int a, int b) { (void)a; (void)b; ++enable_edges; }
 static void LL_GPIO_ResetOutputPin(int a, int b) { (void)a; (void)b; }
-static int MCP4725_SetVoltage_mV(uint16_t mv) { (void)mv; return fail_dac; }
-static void Fan_SetEnabled(uint8_t on) { (void)on; }
-static void Fan_SetDutyPercent(uint8_t duty) { (void)duty; }
-static uint32_t Fan_Get_LastRPM(void) { return rpm; }
-static int32_t Studio_ADC1_ReadHotMilliCelsius(void) { return 35000; }
+static int MCP4725_SetVoltage_mV(uint16_t mv) { dac_mv = mv; ++dac_writes; return fail_dac; }
+static void Fan_SetEnabled(uint8_t on) { fan_enabled = on; }
+static void Fan_SetDutyPercent(uint8_t duty) { fan_duty_seen = duty; }
+static void Fan_SetDutyPercentImmediate(uint8_t duty) { fan_duty_seen = duty; }
+static void Fan_SetMinDutyPercent(uint8_t pct) { fan_min_duty = pct; }
+static uint8_t Fan_GetMinDutyPercent(void) { return fan_min_duty; }
+static uint32_t Fan_Get_LastRPM(void) { ++tach_reads; return rpm; }
+static int32_t Studio_ADC1_ReadHotMilliCelsius(void) { return hot; }
 static int32_t Studio_ADC1_ReadColdMilliCelsius(void) { return cold; }
 static int32_t AHT20_Get_LastTempMilliCelsius(void) { return 25000; }
+static int32_t AHT20_Get_LastDewPointMilliCelsius(void) { return dew; }
 static uint16_t adc1_convert(uint32_t channel, uint8_t *ok)
-{ (void)channel; *ok = 1u; return 4000u; }   /* fixed sample, never times out */
+{ (void)channel; *ok = adc_ok; return adc_code; }
 static int Sdm845_Boot_IsThermalReady(void) { return 1; }
 static int TecPid_Init(TecPid_t *p, float a, float b, float c, float d,
- float e, float f, float g, float h, float i, float j) { return 0; }
+ float e, float f, float g, float h, float i, float j) { ++pid_inits; return 0; }
 static void TecPid_Reset(TecPid_t *p, float m) { reset_measure = m; }
+static void TecPid_TrackOutput(TecPid_t *p, float m, float out) { reset_measure = m; tracked_output = out; }
 static void TecPid_SetSetpoint(TecPid_t *p, float s) {}
-static void TecPid_Update(TecPid_t *p, float m) {}
+static void TecPid_Update(TecPid_t *p, float m) { pid_measure = m; }
 static float TecPid_GetOutput(TecPid_t *p) { return (float)demand; }
 static int qOS_Add_Task(qTask_t *t, void (*cb)(qEvent_t), int pr,
  qTime_t period, int mode, int enabled, void *data) { return 0; }
@@ -72,29 +90,38 @@ static int qOS_Add_Task(qTask_t *t, void (*cb)(qEvent_t), int pr,
 # Callback uses qEvent_t as supplied by QuarkTS; fixtures pass a null event.
 prefix = prefix.replace('typedef int qEvent_t;', 'typedef void *qEvent_t;')
 nv_stubs = '''
-uint32_t NvParams_Get(uint8_t id) { return s_defaults[id]; }
+uint32_t NvParams_Get(uint8_t id) { return params[id]; }
 uint32_t NvParams_GetDefault(uint8_t id) { return s_defaults[id]; }
+uint32_t NvParams_GetCacheGeneration(void) { return nv_cache_gen; }
 '''
-# Exercise current conversion separately; callback tests need no overcurrent.
-control, n_cur = re.subn(
-    r'cur_ok = Studio_ADC1_ReadCurrentMilliamp\(\s*&cur_read\s*\);\s*'
-    r'cur_ma = cur_read;',
-    'cur_ok = 1u; cur_ma = 0;   /* test fixture: valid sample, no overcurrent */',
-    control)
-assert n_cur == 1, 'current-read fixture patch did not match the merged callback'
 source = prefix + defaults + nv_stubs + adc + control
 source += (root/'test/tec_fault_harness.c').read_text(encoding='utf-8')
-with tempfile.TemporaryDirectory(dir=root) as directory:
+# System temp, not the repo: the compiler writes its .obj beside the source,
+# and a killed run used to leave both in the tree root.
+with tempfile.TemporaryDirectory() as directory:
     source_path = Path(directory)/'tec_fault_test.c'
     source_path.write_text(source, encoding='utf-8')
-    command = [args.cc, '-std=c99', '-I', str(root/'Core/INC')]
+    for mode in (None, 0, 1):
+        label = 'default' if mode is None else str(mode)
+        command = args.cc + ['-std=c99', '-I', str(root/'Core/INC')]
+        if mode is not None:
+            command += ['-DTEC_FAN_FAULT_ENABLE=' + str(mode)]
+        if args.syntax_only:
+            command += ['-fsyntax-only', str(source_path)]
+        else:
+            executable = Path(directory)/('tec_fault_' + label + '.exe')
+            command += [str(source_path), '-o', str(executable)]
+        subprocess.run(command, check=True)
+        if not args.syntax_only:
+            subprocess.run([str(executable)], check=True)
+            subprocess.run([str(executable), 'overflow'], check=True)
+        print('TEC_FAN_FAULT_ENABLE=' + label + ': passed', flush=True)
+    for invalid in ('2', '-1'):
+        command = args.cc + ['-std=c99', '-I', str(root/'Core/INC'),
+            '-DTEC_FAN_FAULT_ENABLE=' + invalid, '-c', str(source_path),
+            '-o', str(Path(directory)/'invalid.o')]
+        result = subprocess.run(command, capture_output=True, text=True)
+        assert result.returncode != 0 and 'must be 0 or 1' in result.stderr, result.stderr
+    print('Invalid numeric switch values rejected')
     if args.syntax_only:
-        command += ['-fsyntax-only', str(source_path)]
-    else:
-        executable = Path(directory)/'tec_fault_test.exe'
-        command += [str(source_path), '-o', str(executable)]
-    subprocess.run(command, check=True)
-    if not args.syntax_only:
-        subprocess.run([str(executable)], check=True)
-    else:
-        print('C harness syntax check passed; assertions were NOT executed')
+        print('Syntax checks only; runtime assertions were NOT executed')

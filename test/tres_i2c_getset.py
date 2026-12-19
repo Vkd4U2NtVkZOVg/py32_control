@@ -6,19 +6,24 @@ i2cget/i2cset-style access to the PY32F030 TRES register file
 temperature window at 0x20 (publishes only on a complete single-
 transaction write of all 4 bytes from the window base).
 
-Protocol (tres_i2c_slave.h):
-  write: [regPtr] [data ...]      first byte selects the register pointer,
-                                  following bytes are data (auto-advance).
-  read : [regPtr] (write) RS [data ...]   register pointer auto-increments.
+Protocol (tres_i2c_slave.h, v6 - 16-bit word address):
+  write: [ADDR_MSB][ADDR_LSB] [data ...]   two address bytes select the
+                                  register pointer, following bytes are data
+                                  (auto-advance).
+  read : [ADDR_MSB][ADDR_LSB] (write) RS [data ...]
+                                  register pointer auto-increments.
 
 Registers:
   0x00 CMD          W 3-byte command mailbox ([0xA5][cmd][param]) - see
                     tres_i2c_probe.py, not used here.
   0x10 STATUS       R   0x11 RETRIES R   0x12 PINS R
-  0x13 LASTERR      R   0x14 VERSION R (0x02)
+  0x13 LASTERR      R   0x14 VERSION R (0x06)
   0x20 SDM845_TEMP  RW 4-byte window: SDM845 temperature as int32
                     milli-degrees Celsius, MSB first (big endian). The value
                     publishes atomically once all 4 bytes have landed.
+  0x24 UID          R  12-byte read-only window: PY32 96-bit unique device
+                    ID, three 32-bit words big-endian (word0 = UID[31:0]).
+                    Factory constant; there is no write/commit protocol.
 
 Usage:
   python3 tres_i2c_getset.py get 0x10 5          # i2cget-style block read
@@ -45,7 +50,7 @@ TRES_REG_VERSION = 0x14
 TRES_REG_SDM845_TEMP = 0x20
 TRES_REG_SDM845_TEMP_LEN = 4
 
-TRES_IF_VERSION = 0x02
+TRES_IF_VERSION = 0x06
 
 # milli-degree Celsius values exercised by the "test" subcommand: negative
 # (two's complement over the bus), zero, and positive extremes.
@@ -63,15 +68,19 @@ class Tres:
         self.addr = addr
 
     def get(self, reg, n=1):
-        """i2cget-style: write regPtr, repeated start, read n bytes."""
-        wr = self._i2c_msg.write(self.addr, struct.pack("B", reg))
+        """i2cget-style: write the 16-bit word address (MSB then LSB),
+        repeated start, read n bytes. v6 protocol."""
+        wr = self._i2c_msg.write(self.addr, struct.pack(">H", reg))
         rd = self._i2c_msg.read(self.addr, n)
         self.bus.i2c_rdwr(wr, rd)
         return list(rd)
 
     def set(self, reg, data):
-        """i2cset-style: write regPtr then the data bytes in one transaction."""
-        self.bus.write_i2c_block_data(self.addr, reg, list(data))
+        """i2cset-style: 16-bit word address then the data bytes, one
+        transaction. smbus block writes take a single command byte, so the
+        address MSB goes there and the LSB rides at the front of the payload."""
+        payload = list(struct.pack(">H", reg)) + list(data)
+        self.bus.write_i2c_block_data(self.addr, payload[0], payload[1:])
 
     def get_temp(self):
         """Read the 4-byte window and assemble it (big endian, signed)."""

@@ -1,5 +1,109 @@
 # 工作日志
 
+## 2026-10-16：EN 死区去滞回；露点保护去掉最小输出钳位（duty < EN_OFF_PCT 直接关 TEC_VEN）
+
+### 背景
+
+- 台架观察到 duty 卡在 12（旧 `dew_min_duty = EN_OFF_PCT+4`），去掉滞回后卡在 8（`dew_min_duty = EN_OFF_PCT`）。用户目标：**duty 低于 8 时直接拉低 TEC_VEN**，不需要用最小输出把 duty 顶在死区之上。
+
+### 改动（未提交）
+
+- `tec_control.c`：删除 `TEC_EN_HYST_PCT` 宏及其注释。EN 死区两侧统一用 `NV_TEC_EN_OFF_PCT` 单一阈值：EN 开 + duty < off → 撤 EN；EN 关 + duty < off → 保持关；EN 关 + duty ≥ off → 首次使能路径。参数校验上限由 `100-4` 放开到 `100`。
+- `tec_control.c`：删除 `dew_min_duty`、`dew_was_hold` 及全部使用点。PID 主循环去掉露点保持分支（不再 `TecPid_TrackOutput` 强制输出 / 释放 re-anchor）；首次使能不再覆盖 `start_duty`；斜坡不再钳 `duty ≥ dew_min_duty`。露点保护降级为：抬升目标（露点 + 2°C）+ 锁存 `s_dew_hold` + 报警，**不再限制输出**——需求低于 EN_OFF_PCT 时由 EN 死区直接关断 TEC（零电流）。
+- `nv_params.h` / `nv_params.c`：`EN_OFF_PCT` 注释去掉滞回与 dew-floor 描述。
+- `test/tec_fault_harness.c`：露点断言按新行为重写（保持期间不再钉 8；demand=0 时 EN 关断 dac=0；释放走首次使能锚点 10+ramp5=15；EN_OFF 热加载 8→20 后 15 仍关、25 重新使能）。
+
+### 行为变化
+
+- 露点保护不再有"最小输出保持"：`s_dew_hold` 只负责抬目标 + 锁存 + 报警，duty 可自由降到 0 → EN 死区（默认 8%）在 duty < 8 时拉低 TEC_VEN。
+- 代价：露点边界可能形成慢速 bang-bang（关断 → 回暖 → 重新制冷 → 再关），因目标被抬到露点+2°C，实际开关频率不高。
+- `EN_OFF_PCT` 设 0 会禁用整个 EN 关断（`duty < 0` 永不成立），TEC 不会被该参数关断且低 duty 时转换器进入 UVP 打嗝区——不要用 0 实现"关断"。
+
+### 验证
+
+- `run_tec_fault_tests.py --syntax-only`（ARM 交叉编译器）三种构建模式（默认 / 0 / 1）通过。
+- 新断言期望值用独立 Python 模拟逐场景核对（进入保持、demand=0 关断、阈值波动、释放恢复、露点缺失 + FF 禁用、EN_OFF 热加载）全部通过。
+- 未做完整固件链接与实机验证，需台架复测露点触发-关断-恢复。
+
+
+## 2026-10-12：露点保护改为最小输出保持
+
+- 基于 `bd6498d`，按用户要求将原先被注释的露点停机逻辑替换为已启用的限功率模式。冷端达到露点 + DEWPOINT_MARGIN（默认 2°C）时进入保持，回升到该阈值以上 1°C 时退出；控制目标也不得低于露点加裕量。保留原调试基础目标 5000 m°C。
+- 最小输出采用 EN_OFF_PCT + 4 个百分点，默认 12%，确保越过现有启停死区。进入和退出遵守原输出斜坡，首次启用先强制写入最小 DAC 输出。保护期间不因露点条件切断 TEC EN，禁用附加前馈，冻结 PID 累积；退出时按实际输出重新跟踪，避免积累后突增。
+- 露点样本缺失、过期或超出有效范围时维持最小输出并报告 SENSOR / DEWPOINT。过温、过流、冷端测温失败、ADC 异常、DAC 失败及已启用的风扇失速联锁仍优先停机。接口版本及 NVRAM 布局不变。
+- 验证：默认、测速开关 0/1 三种构建的主机 C 回归全部通过；覆盖阈值附近 100 次波动不反复使能、80% 向 12% 斜坡下降、回温后斜坡恢复、露点缺失与前馈不绕过限幅、其他故障优先。实际 PID 实现的输出跟踪/无历史跳变测试通过；控制与 PID 在测速 0/1 下均编译生成 Cortex-M0+ 对象文件；差异空白检查通过。
+- 限制：尚未进行完整固件链接及实机验证。12% 是现有控制百分比，需台架确认转换器稳定性，并非已测得的最小物理制冷功率；最小输出仍可能过冷，因此此模式不保证绝不结露。
+
+## 2026-10-12：复核 GLM 风扇测速保护开关（116d2ea）
+
+- 已快进到 GLM 的 `116d2ea789bc123e42178912c145dcf07279d6c0`，保留用户请求的无风扇台架开关及默认启用策略。
+- 审核结论：正确配置为 0/1 时，条件编译范围覆盖失速状态、宽限、联锁及检测，风扇温控输出与其余保护仍保留；未发现这些路径新增的运行时故障。
+- 修复配置缺口：原 `==1` 判断会把 2、-1 等数值静默当作禁用，现加入编译错误校验，只接受数值 0/1。
+- 修复回归覆盖缺口：测试原先无条件引用 `s_fan_stalled`，无法构建关闭模式。测试器现在编译并实际执行默认、0、1 三种配置；启用模式保留失速联锁/恢复/死区用例，关闭模式验证 RPM=0 连续 200 轮仍能运行且不查询测速；三种模式均验证过温、冷端传感器、ADC、电流换算、过流和 DAC 故障保护。
+- 验证：上述主机 C 断言全部通过，2/-1 配置按预期编译失败；实际设备头文件下 `tec_control.c` 两种模式均生成 Cortex-M0+ 对象文件，`git diff --check` 通过。未做完整固件链接或实机运行。
+
+
+## 2026-10-12：接口 v3 配套主机工具
+
+新增 `test/tres_host.py`，复用已验证的命令确认与参数协议，提供只读状态/参数查询、JSON 整表备份恢复、单槽修改、整表保存后 Flash 重载校验、默认值/重载、TRES reset/DFU、单次温度写入和 Linux thermal sysfs 持续上报。默认总线 3、地址 0x50；操作前检查接口版本 0x03。温度上报每轮重新读取实际源，读取/总线错误直接退出，不重播旧样本，不自动更改 COLD_SOURCE。
+
+- 新增 `test/HOST_README.md`、`test/requirements-host.txt`，打包时依赖文件命名为 requirements.txt；支持 Python 3.8+。
+- 新增 `test/test_host.py` 的 6 项离线测试，覆盖默认只读、保存和负温度编码、备份恢复、损坏备份写入前拒绝、真实温度读取及错误停止、Flash 失败和资源关闭；与原有 8 项探针测试全部通过。
+- 提供仓库内独立压缩包 `dist/tres-host-v3.zip`，包含 CLI、协议依赖、低层诊断脚本、说明和离线测试。未连接或操作实际 I2C 硬件。
+
+
+## 2026-10-12：合并 GLM 修复并关闭复审遗留项
+
+### 基线与分支
+
+- 工作分支：`codex/tec-fault-interlocks`；先合并 GLM 的 `origin/test/tres-sequencer`（`00e2007401566d66eb708c886abb219d215ad94c`），合并提交 `b6fd359`，无冲突。
+- 本轮修复基于合并结果；不回退 GLM 已完成的事务写入保护、ADC 有效标志、Flash 加锁、报警清理和启动超时成功优先等改动。
+- 保留用户此前确认的调试配置：`target_mc=5000` 以及暂时注释的露点保护；电流校准仍在重启后加载。
+
+### 修复与行为
+
+1. 新发现的组合故障：电流 ADC 超时、可信范围外或换算溢出时关闭 TEC、重置 PID、接管风扇并全速；同轮热端过温也报告 OVERTEMP。恢复依旧经过强制 DAC 锚点。
+2. 原 #2：主机温度超过 5000 ms 未更新即失效，直到完整新样本到达；无符号时间差支持计时回绕。主机应至少每秒更新一次。
+3. 原 #4：NMI、HardFault、Error_Handler 在死循环前用 GPIO 直接关闭 TEC_VEN，不依赖调度器、I2C 或 DAC。此处不是独立硬件看门狗，任意 CPU 锁死仍需板级保护。
+4. 原 #5：电流 uint64 结果超出 uint32 时返回无效而非截断；热端补偿在 int64 内限幅后才缩窄。默认 ADC=4000 的 3516 mA 换算保持不变。
+5. 原 #7/#8：命令邮箱在整个执行期间保持 BUSY；满时明确返回 BUSY 错误。保存失败返回 FLASH 错误；新增完成计数和 RELOAD_PARAMS，主机等待命令执行结束后检查结果，再从 Flash 重载验证，避免 RAM 回读冒充持久化。
+6. 原 #9：DMA RX 环扩为 512 字节，半传输/整传输 IRQ 维护绝对生产位置。未读绕满、复制期间覆盖、延迟 IRQ 的不确定整圈和 DMA 错误均丢弃不可信数据，计数并重置启动检测器，禁止跨缺口拼接 banner。
+7. 原 #11：并线模式下 UART 初始化全过程保持 PA0 高阻、USART2 RX-only，首次主动发送才按 GLM 的隔离顺序接管。
+8. 原 #12：NVRAM v5 CRC 覆盖序列号及全部参数；新旧记录比较支持 uint32 回绕；有效 v5 优先于 v4。首次加载有效 v4 校准时向另一个槽写入 v5，保留旧槽；迁移中断可以恢复旧记录，不主动恢复默认校准。
+9. 原 #13：AHT20 初始化失败延迟重试，成功后重新检查校准状态；触发失败不继续读取旧结果；数据超过 25 s 失效。ISR 查询状态不修改 FSM 正在使用的初始化/触发结果。
+10. 原 #14：NVRAM 仿真从源码读取版本和参数数量，实际模拟逐页擦写，并补充逐字断电、序列号位翻转和 v4 迁移。启动回放改为执行生产 C 回调，不再维护过时的 Python 重试状态机。
+11. 原 #15/#16/#17：MCP4725 EEPROM 改发三字节包；Q16 解析先识别十六进制等整数前缀，拒绝无穷大；探针默认只读，REPORT_FAIL 测试必须显式传 `--commands`。
+
+### 接口与升级约定
+
+- I2C VERSION 从 `0x02` 升为 `0x03`，主机脚本随固件一起升级。
+- STATUS bit5 为命令 BUSY；LASTERR 新增 3=FLASH、4=BUSY；`0x15` 为已执行命令计数（成功/失败都计数，模 256），`0x16` 为 UART 接收缺口计数（模 256）。
+- 命令 6=RELOAD_PARAMS：从有效 Flash 记录重载 RAM，失败不覆盖 RAM。主机协议要求单一写入者串行发命令；参数读取地址保持不变。
+- NVRAM v5 保持 36 槽及原字段偏移，升级读取 v4；旧固件不能读取 v5，降级应先导出参数并安排恢复，不能假设双向兼容。
+- `--params` 仍是显式修改 Flash 的测试，整体备份/恢复沿用 GLM 修复；进程或设备掉电、总线中断可能使恢复无法完成，不声明异常情况下绝对恢复。
+
+### 验证结果
+
+- 使用工作区独立 Zig 0.16.0 C 编译器实际执行 `test/run_tec_fault_tests.py`：原故障联锁、真实电流 ADC 超时、过流/可信度、组合过温、恢复、64 位补偿限幅通过；另起进程验证首次校准溢出反例，避免静态校准缓存影响用例。
+- `test/run_boundary_tests.py`：7 组真实 C 函数测试通过，涵盖启动超时成功优先/终止策略、AHT20 重试与过期、主机温度回绕/失效、命令忙与失败确认、DMA 绕满/延迟 IRQ/错误、NVRAM 记录选择、EEPROM 包格式。
+- `test/nv_dualslot_sim.py`：232 项原有断电场景、v4 迁移及代数回绕、65 个逐字断电位置、32 个序列号单比特翻转通过。
+- `test/test_probe.py`：8 项离线测试通过，涵盖默认无写入、显式命令、整表恢复、保存失败反馈、忙时拒发、完成计数回绕、保存重载及 Q16 输入。
+- 所有 Core C 翻译单元已用 Cortex-M0+ 目标生成临时对象文件，使用真实项目设备头文件和现有 newlib 头文件；这不是 EIDE/GNU ARM 的完整固件链接，也不是上板验证。`git diff --check` 通过。
+- 待实机验收：电流故障并发过温、主机断更、AHT20 断开/恢复、MCU 异常、持续 UART 日志及 Flash 操作期间接收缺口、v4 升级断电、UART 上电引脚波形。未烧录或操作设备。
+
+### 复现命令
+
+```text
+python test/run_tec_fault_tests.py --cc <zig.exe> cc
+python test/run_boundary_tests.py --cc <zig.exe> cc
+python test/replay_boot_fsm.py --cc <zig.exe> cc
+python -B test/nv_dualslot_sim.py
+python -B test/test_probe.py
+```
+
+也可将 `--cc <zig.exe> cc` 换为 `--cc gcc`。完整 ARM 构建使用现有 EIDE 工程及正式 GNU ARM 工具链。
+
+
 > 本文件流式记录本项目（PY32F030 固件 + QuarkTS）的核心开发过程、实现方式与核心流程图。
 > 新章节追加在文件末尾（不修改已记录的历史）。
 
@@ -3434,3 +3538,67 @@ grep 复核:`NvParams_Save` 共 9 个返回点,现在 8 个带锁返回 + 1 个"
 ### 验证
 
 编译 0 项目警告;`test/replay_boot_fsm.py` 三场景(A 故障复现/B 修复/C 诚实超时)重放结果不变——该离线模型本就按"先查锁存再判超时"的语义书写,与修复后固件一致。
+
+---
+
+## 2026-10-11 — 风扇故障检测可编译开关（TEC_FAN_FAULT_ENABLE，无风扇调试）
+
+### 背景
+
+板级调试/裸机 bring-up 时无风扇：tach 无脉冲 → RPM 恒 0 → 风扇失速检测持续置 `TEC_ALARM_FAN_FAULT`，且"失速联锁"（`s_fan_stalled`）会**永久阻塞首次使能路径**——没风扇时 TEC 根本无法开启。
+
+### 实现
+
+`tec_control.h` 新增编译开关（默认 1 = 启用）：
+
+```c
+#ifndef TEC_FAN_FAULT_ENABLE
+#define TEC_FAN_FAULT_ENABLE (1u)
+#endif
+```
+
+`tec_control.c` 用 `#if (TEC_FAN_FAULT_ENABLE == 1)` 包住全部风扇故障逻辑：
+
+1. 静态变量 `s_fan_stall_ms / s_fan_grace_ms / s_fan_stalled / s_fan_started` 声明 + `TecControl_Init()` 清零；
+2. 失速联锁块（PID 前，"stalled fan 必须恢复才能 enable"）；
+3. 首次使能时的 spool-up grace 武装；
+4. §8 stall 检测段（FAN_FAULT 报警 + 持续失速切 TEC + 100% 驱动）——**保留** `fan_duty = tec_fan_duty_from_hot()` 的计算和 `Fan_SetDutyPercent(fan_duty)` 输出（热端风扇斜坡不受开关影响），只包住 tach 判定/覆写/计时。
+
+宏关时：无 FAN_FAULT 报警、无失速切 TEC、无联锁，风扇仍按热端斜坡驱动；RPM 恒 0 不再干扰 TEC 使能。
+
+### 验证
+
+- `TEC_FAN_FAULT_ENABLE=1` 与 `=0` 双态编译 tec_control.c：均 0 错 0 警；
+- 全量 Core/SRC（宏开）编译 0 警；`nv_dualslot_sim.py` 232 + CRC/回绕/迁移 + 掉电枚举全过。
+
+---
+
+## 2026-10-12 — NVRAM 运行期热加载（deepseek 实现 + glm 审查修复）
+
+### 背景
+
+运行期通过 I2C 窗口改 NVRAM 参数全部不生效——`TecControl_Init()` 只快照一次 `Tec_Params_t`（`s_p`），控制循环每周期读 `s_p`，而 I2C 写只更新 `s_cache`（RAM），两者脱节，必须重启才生效。
+
+### deepseek 实现（cache generation + 每周期重读）
+
+- `nv_params.c`：新增 `s_cache_gen`（volatile），`NvParams_Set/Reload/load_defaults` 统一经 `nv_cache_bump()` 递增；新增 `NvParams_GetCacheGeneration()`；
+- `tec_control.c`：`TecControl_Cb` 周期开头 `tec_params_reload_if_needed()` 对比 generation，变化则重读 `s_p` + 重应用 PID；
+- **周期豁免**：`CONTROL_PERIOD_MS` 固定启动值（QuarkTS 调度 + PID ki/kd 归一化由它决定，运行期改会静默重标定所有物理增益）——`s_loop_period_ms` 兜底，风扇 stall 计时也用固定周期；
+- **PID 增益豁免**：仅在增益**值**变化时重置 PID（`TecPid_Init` 会清积分器/历史），改无关槽位不打扰运行中的控制器；`FLOAT_NAN` 种子保证首次必初始化；
+- 测试：`run_tec_fault_tests.py` + `tec_fault_harness.c` 补热加载用例（无关槽位不重置 PID、真实增益变化才重置、周期写不改风扇计时）。
+
+### glm 审查修复
+
+1. **删 `target_mc = 5000` 调试残留**（GPT `2cbc2f6` 带入）：它把目标温度硬钉 5°C，热加载改 `TARGET_BASE` 也失效、冷端被过度制冷——这是"恒定 duty"问题的另一根源；
+2. `TEC_FAN_FAULT_ENABLE` 恢复默认 `1u`（deepseek 调试时改成了 0）；
+3. 确认 PID 重置按值比较（deepseek 初版按 generation 比较会误重置，二次修改已修正，测试覆盖）。
+
+### 验证
+
+- 全量 Core/SRC 编译 0 错 0 警（`TEC_FAN_FAULT_ENABLE=1`）；
+- `run_tec_fault_tests.py --syntax-only`：default/0/1 三态 + 非法值拒绝全通过（运行时断言需主机 gcc，当前 Windows 无主机编译器，仅做语法检查）。
+
+### 遗留
+
+- 运行期改 `CONTROL_PERIOD_MS` 仍须重启（有意设计，注释已说明）；
+- 热加载只影响 TEC 控制任务，ADC/AHT20/fan_task 等其余快照不受此机制覆盖。

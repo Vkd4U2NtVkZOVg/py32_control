@@ -86,8 +86,8 @@ void Studio_GPIO_Init(void)
   LL_IOP_GRP1_EnableClock(LL_IOP_GRP1_PERIPH_GPIOB);
   LL_IOP_GRP1_EnableClock(LL_IOP_GRP1_PERIPH_GPIOF);
 
-  LL_GPIO_ResetOutputPin(GPIOA, TRES_RST_Pin|FAN_CH_SW_Pin|TEC_VEN_Pin|TRES_VDD33USB_CTRL_Pin);
-  GPIO_InitStruct.Pin = TRES_RST_Pin|FAN_CH_SW_Pin|TEC_VEN_Pin|TRES_VDD33USB_CTRL_Pin;
+  LL_GPIO_ResetOutputPin(GPIOA, TRES_RST_Pin|TEC_VEN_Pin|TRES_VDD33USB_CTRL_Pin);
+  GPIO_InitStruct.Pin = TRES_RST_Pin|TEC_VEN_Pin|TRES_VDD33USB_CTRL_Pin;
   GPIO_InitStruct.Mode = LL_GPIO_MODE_OUTPUT;
   GPIO_InitStruct.Pull = LL_GPIO_PULL_DOWN;
   GPIO_InitStruct.Speed = LL_GPIO_SPEED_FREQ_LOW;
@@ -120,6 +120,16 @@ void Studio_GPIO_Init(void)
   GPIO_InitStruct.Pull = LL_GPIO_PULL_DOWN;
   LL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
+  /* Fan power rail enable (FAN_PWR_EN, PA11): push-pull output, default OFF
+   * so the fan is unpowered until Fan_Init() runs its startup kick. A pull
+   * resistor is meaningless on a driven push-pull output, so PULL_NO. */
+  LL_GPIO_ResetOutputPin( GPIOA, FAN_PWR_EN_Pin );
+  GPIO_InitStruct.Pin = FAN_PWR_EN_Pin;
+  GPIO_InitStruct.Mode = LL_GPIO_MODE_OUTPUT;
+  GPIO_InitStruct.Pull = LL_GPIO_PULL_NO;
+  GPIO_InitStruct.Speed = LL_GPIO_SPEED_FREQ_LOW;
+  GPIO_InitStruct.OutputType = LL_GPIO_OUTPUT_PUSHPULL;
+  LL_GPIO_Init( GPIOA, &GPIO_InitStruct );
   LL_GPIO_ResetOutputPin(GPIOB, TRES_BOOT0_Pin|TRES_PWR_EN_Pin);
   GPIO_InitStruct.Pin = TRES_BOOT0_Pin|TRES_PWR_EN_Pin;
   GPIO_InitStruct.Mode = LL_GPIO_MODE_OUTPUT;
@@ -164,3 +174,19 @@ void Studio_GPIO_Init(void)
 /* USER CODE BEGIN 1 */
 
 /* USER CODE END 1 */
+
+/* GPIO-only fatal shutdown: independent of scheduler, DAC and interrupts. */
+void Board_FatalShutdown(void)
+{
+    LL_GPIO_InitTypeDef pin = {0};
+    __disable_irq();
+    LL_IOP_GRP1_EnableClock(LL_IOP_GRP1_PERIPH_GPIOA);
+    LL_GPIO_ResetOutputPin(TEC_VEN_Port, TEC_VEN_Pin);
+    pin.Pin = TEC_VEN_Pin;
+    pin.Mode = LL_GPIO_MODE_OUTPUT;
+    pin.OutputType = LL_GPIO_OUTPUT_PUSHPULL;
+    pin.Pull = LL_GPIO_PULL_NO;
+    pin.Speed = LL_GPIO_SPEED_FREQ_LOW;
+    LL_GPIO_Init(TEC_VEN_Port, &pin);
+}
+

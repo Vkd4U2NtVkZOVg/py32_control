@@ -49,12 +49,13 @@ extern "C" {
 
 #define TRES_RST_Pin LL_GPIO_PIN_8
 #define TRES_RST_Port GPIOA
-#define FAN_CH_SW_Pin LL_GPIO_PIN_11
-#define FAN_CH_SW_Port GPIOA
 #define TEC_VEN_Pin LL_GPIO_PIN_12
 #define TEC_VEN_Port GPIOA
 #define TRES_VDD33USB_CTRL_Pin LL_GPIO_PIN_15
 #define TRES_VDD33USB_CTRL_Port GPIOA
+/* fan power enable */
+#define FAN_PWR_EN_Pin LL_GPIO_PIN_11
+#define FAN_PWR_EN_Port GPIOA
 /* Schematic net mapping: PB0 = PY_SOFT_IIC_SDA, PB1 = PY_SOFT_IIC_SCL. */
 #define SOFT_IIC_SDA_Pin LL_GPIO_PIN_0
 #define SOFT_IIC_SDA_Port GPIOB
@@ -79,6 +80,7 @@ extern "C" {
 #define UART2_TX_SW_Port GPIOF
 
 void Studio_GPIO_Init(void);
+void Board_FatalShutdown(void);
 
 /* USER CODE BEGIN Prototypes */
 

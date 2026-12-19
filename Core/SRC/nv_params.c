@@ -2,19 +2,12 @@
  * @file nv_params.c
  * @brief Non-volatile parameter storage over the internal FLASH.
  *
- * Implements a single-block parameter store in the last FLASH sector
- * (page 0x0800F000). The block is one 128-byte flash page, packed by a union:
- *
- *     [ magic 4B ][ version 4B ][ crc32 4B ][ params[COUNT] ][ auto pad ]
- *
- * The pad is derived at compile time (union with a 128-byte page array), so
- * adding a parameter never needs manual byte bookkeeping.
- *
- * On power-up NvParams_Init() copies the stored block into the RAM cache after
- * validating magic/version/crc; on any mismatch it fills the cache with the
- * firmware defaults (TEC-specific, see s_defaults below - no tunable macros
- * remain in the controller code). NvParams_Save() erases the page and programms
- * the whole block again (single-block direct write, ~10k cycle endurance).
+ * Two page-aligned A/B records occupy the reserved last FLASH sector.
+ * Each v5 record stores [magic][version][seq][crc][params][page padding].
+ * CRC covers seq + params. Save writes and verifies the inactive record;
+ * a torn write preserves the previous complete record. Sequence ordering
+ * handles uint32 wrap. Valid legacy v4 records are migrated copy-on-write
+ * at startup without resetting calibration; v5 records take precedence.
  *
  * All flash access is done directly on the FLASH registers (unlock with the
  * key sequence, page erase, page program) because this project is a pure LL
@@ -36,7 +29,12 @@
 /*============================================================================*/
 #define NVM_BASE        (0x0800F000UL)  /**< last flash sector, page-aligned  */
 #define NVM_MAGIC       (0x4E564433u)   /**< 'NVD3'                            */
-#define NVM_VERSION     (4u)            /**< v4: + EN anti-hiccup deadband slot */
+#define NVM_VERSION     (9u)            /**< v9: five SDM845 precheck slots added
+                                             (37 -> 42). v8 was: TARGET_OFFSET
+                                             direction changed:
+                                             SIGNED +/-20 C, POSITIVE raises the
+                                             target (v7 had an unsigned 0..20000
+                                             magnitude that lowered it)        */
 #define NVM_PAGE_BYTES  (128u)          /**< PY32F030 flash page size          */
 #define NVM_SLOTS       (2u)            /**< A/B slots; Save flips between them*/
 
@@ -45,8 +43,25 @@
 #define NVM_ERR_CRC     (-2)
 #define NVM_ERR_FLASH   (-3)
 
-/* Timeout for flash busy-poll, in arbitrary iterations (~1 s of margin). */
-#define NVM_FLASH_TIMEOUT  ( 1000000u )
+/* Bound on each flash BUSY poll, in loop iterations.
+ *
+ * Sized from the datasheet instead of picked: page program t_prog is 1.0 ms
+ * typ / 1.5 ms max, page/sector erase tERASE is 3.0 ms typ / 4.5 ms max
+ * (PY32F030 datasheet V2.1, table 5-18 "存储器特性"). One Save erases and
+ * programs NVM_PAGES (2) pages, and every wait below covers a single
+ * operation, so the longest wait is one 4.5 ms erase.
+ *
+ * One pass of the poll loop is ~0.3 us at 32 MHz with -Og, i.e. ~15000 passes
+ * for that worst case; 100000 leaves a ~7x margin. The old 1000000 was
+ * ~300 ms per wait - and all four waits run inside __disable_irq(), so a
+ * stuck BUSY flag held the whole system, scheduler tick included, for over a
+ * second before returning NVM_ERR_FLASH. 100000 bounds that to ~30 ms.
+ *
+ * The assert refuses a bound that could expire before the hardware is done
+ * (~30000 passes is 6-9 ms depending on the pass cost). */
+#define NVM_FLASH_TIMEOUT  ( 100000u )
+_Static_assert( NVM_FLASH_TIMEOUT >= 30000u,
+                "flash wait bound is shorter than the datasheet worst-case erase" );
 
 /* Program/erase timing rows: each entry is the base address of the device
  * flash-timing parameter table in the information block (row 0 = HSI grade 0
@@ -79,7 +94,7 @@ typedef struct {
     uint32_t magic;
     uint32_t version;
     uint32_t seq;                       /**< write generation (monotonic)      */
-    uint32_t crc;                       /**< CRC-32 over params[]             */
+    uint32_t crc;                       /**< CRC-32 over seq + params[]             */
     uint32_t params[ NVM_PARAM_COUNT ];
 } Nvm_Block_Data_t;
 
@@ -102,6 +117,17 @@ _Static_assert( sizeof( Nvm_Block_t ) == NVM_BLOCK_SIZE,
 _Static_assert( ( NVM_SLOTS * NVM_BLOCK_SIZE ) <= 4096u,
                 "dual-slot NVM store exceeds the reserved 4 KB sector" );
 
+/* Legacy v4 records (magic NVD3, version 4 - written by the v4 firmware up
+ * to 8a05df7) held 36 parameter slots and their CRC-32 covered exactly those
+ * 36 words (144 bytes). The table has grown since, so sizeof(params) is NOT
+ * the length that record used: hashing the current size would run into the
+ * v4 record's zero padding and never match, silently discarding a valid
+ * calibration. Pin the legacy length here instead. */
+#define NVM_V4_PARAM_COUNT  ( 36u )
+#define NVM_V4_PARAM_BYTES  ( NVM_V4_PARAM_COUNT * 4u )
+_Static_assert( NVM_V4_PARAM_COUNT <= NVM_PARAM_COUNT,
+                "a v4 record cannot hold more slots than the current table" );
+
 /*============================================================================*/
 /* RAM cache + defaults                                                        */
 /*============================================================================*/
@@ -110,15 +136,34 @@ static uint32_t s_active_slot;      /**< slot holding the newest good block  */
 static uint32_t s_active_seq;       /**< its seq (next Save writes seq+1)    */
 static uint8_t  s_active_valid;     /**< 0 until a good block was seen/written*/
 
+/* Cache generation: bumped by EVERY path that changes s_cache, so consumers
+ * that snapshot parameter values (tec_control.c's Tec_Params_t) can tell that
+ * their copy is stale and reload it. Never decremented; comparisons are
+ * "different from my copy", not ordering, so a single wrap after 2^32 changes
+ * is harmless.
+ *
+ * volatile because NvParams_Set() is called from the I2C slave ISR while the
+ * readers run in task context. It is a pure change indicator, so a lost update
+ * under a race at worst delays a consumer's reload by one of its own cycles -
+ * it can never make a consumer miss a change permanently. */
+static volatile uint32_t s_cache_gen;
+
+/* Single funnel for every cache mutation: keeps the generation count honest
+ * instead of requiring each writer to remember to bump it. */
+static void nv_cache_bump( void )
+{
+    s_cache_gen++;
+}
+
 /* Production defaults for every TEC slot (index order = NvParamTecId_t).
  * These match the previous tunable macros in tec_control.h/adc.h. The unit
  * is stored as-is, with float gains in Q16; scale back with
  * (float)value / NVM_Q16_SCALE. */
 static const uint32_t s_defaults[ NVM_PARAM_COUNT ] = {
-    [NV_TEC_PID_KP_Q16]                = NVM_Q16( 0.1f ),
-    [NV_TEC_PID_KI_Q16]                = NVM_Q16( 0.1f ),
-    [NV_TEC_PID_KD_Q16]                = NVM_Q16( 0.1f ),
-    [NV_TEC_TARGET_BASE_MILLIC]        = 45000u,
+    [NV_TEC_PID_KP_Q16]                = NVM_Q16( 0.01f ),
+    [NV_TEC_PID_KI_Q16]                = NVM_Q16( 0.01f ),
+    [NV_TEC_PID_KD_Q16]                = NVM_Q16( 0.25f ),
+    [NV_TEC_TARGET_BASE_MILLIC]        = 35000u,
     [NV_TEC_HOT_OVERTEMP_MILLIC]       = 80000u,
     [NV_TEC_HOT_DANGER_MILLIC]         = 90000u,
     [NV_TEC_CURRENT_FEEDFORWARD_MA]    = 2000u,/* RESERVED, no consumer: the current-
@@ -128,7 +173,7 @@ static const uint32_t s_defaults[ NVM_PARAM_COUNT ] = {
     [NV_TEC_CURRENT_DANGER_MA]         = 3000u,
     [NV_TEC_FAN_MIN_RPM]               = 500u,
     [NV_TEC_CONTROL_PERIOD_MS]         = 500u,
-    [NV_TEC_DAC_MAX_CTRL_MV]           = 1600u,/* FB-injection window top = TEC OFF
+    [NV_TEC_DAC_MAX_CTRL_MV]           = 1500u,/* FB-injection window top = TEC OFF
                                                   end: injection cancels the R2
                                                   current and VOUT pins at ≈0 V.
                                                   R3=20k theory puts the pin at
@@ -138,7 +183,7 @@ static const uint32_t s_defaults[ NVM_PARAM_COUNT ] = {
                                                   Bench-calibrate the exact point.  */
     [NV_TEC_FAN_TEMP_BASE_MILLIC]      = 40000u,
     [NV_TEC_FAN_TEMP_FULL_MILLIC]      = 60000u,
-    [NV_TEC_FAN_DUTY_BASE]             = 30u,
+    [NV_TEC_FAN_DUTY_BASE]             = 5u,
     [NV_TEC_CURRENT_SHUNT_UOHM]        = 20000u,
     [NV_TEC_CURRENT_AMP_GAIN]          = 50u,
     [NV_TEC_CURRENT_DIVIDER_NUM]       = 1u,
@@ -193,10 +238,28 @@ static const uint32_t s_defaults[ NVM_PARAM_COUNT ] = {
                                                   TPS565201 UVP-hiccup region and
                                                   the inductor whines; a disabled
                                                   converter has zero TEC current and
-                                                  the cold side warms back up.
-                                                  Re-enable at off+4 (hysteresis).
-                                                  8 % ~= 0.5 V on the 6 V TEC;
-                                                  bench-calibrate the boundary.     */
+                                                  the cold side warms back up. The
+                                                  same value is also the re-enable
+                                                  threshold (no hysteresis); bench-
+                                                  calibrate the boundary.     */
+    [NV_TEC_TARGET_OFFSET_MILLIC]      = 0u,   /* NTC-to-CPU gap: SIGNED
+                                                  -20000..+20000. Plain
+                                                  arithmetic on the setpoint
+                                                  (target + offset): POSITIVE
+                                                  raises the cold target,
+                                                  NEGATIVE lowers it, and only
+                                                  negative may sit below the
+                                                  dew floor.
+                                                  Default 0 = no compensation     */
+    /* SDM845 boot precheck (see nv_params.h). Defaults match the macros these
+     * replaced; the relations are checked in Sdm845_Boot_Init(). */
+    [NV_SDM845_PRECHECK_TEMP_MILLIC]     = 70000u, /* 70 °C: too hot to boot     */
+    [NV_SDM845_PRECHECK_CLEAR_MILLIC]    = 60000u, /* 60 °C: cool enough         */
+    [NV_SDM845_PRECHECK_VALID_MIN_MILLIC] = (uint32_t)( -20000 ), /* -20 °C      */
+    [NV_SDM845_PRECHECK_VALID_MAX_MILLIC] = 120000u,              /* 120 °C      */
+    [NV_SDM845_PRECHECK_MAX_S]           = 300u,   /* 5 min of cooling, then
+                                                      fail open so a dead AHT20
+                                                      cannot brick the boot      */
 };
 
 /*============================================================================*/
@@ -218,9 +281,34 @@ static uint32_t nv_crc32( const uint8_t *data, uint32_t length )
     return ~crc;
 }
 
+/* Include the generation without changing the existing on-flash offsets. */
+static uint32_t nv_block_crc(const Nvm_Block_Data_t *block)
+{
+    const uint8_t *seq = (const uint8_t *)&block->seq;
+    const uint8_t *params = (const uint8_t *)block->params;
+    uint32_t crc = 0xFFFFFFFFu;
+    uint32_t i;
+    uint8_t bit;
+    /* Stream both regions without a second parameter-sized stack buffer. */
+    for (i = 0u; i < sizeof(block->seq) + sizeof(block->params); ++i) {
+        crc ^= (i < sizeof(block->seq)) ? seq[i] : params[i - sizeof(block->seq)];
+        for (bit = 0u; bit < 8u; ++bit) {
+            crc = (crc & 1u) ? (crc >> 1u) ^ 0xEDB88320u : (crc >> 1u);
+        }
+    }
+    return ~crc;
+}
+
+/* Raw table replacement - NO critical section of its own. Callers decide,
+ * because the required protection differs: NvParams_Init() runs before the
+ * I2C slave ISR exists (nothing to guard against), NvParams_Set() is already
+ * a single aligned slot store, while the bulk writers
+ * (NvParams_Reload/NvParams_RestoreDefaults) must disable interrupts around
+ * it or the ISR can interleave a one-slot write into the copy. */
 static void nv_load_defaults( void )
 {
     memcpy( s_cache, s_defaults, sizeof( s_cache ) );
+    nv_cache_bump();
 }
 
 /* Mirror HAL __HAL_FLASH_TIMMING_SEQUENCE_CONFIG: pick the timing table from
@@ -250,7 +338,7 @@ static void nv_flash_timing_config( void )
 /*============================================================================*/
 /* Public API                                                                  */
 /*============================================================================*/
-void NvParams_Init( void )
+int NvParams_Reload( void )
 {
     static const Nvm_Block_t * const slot[ NVM_SLOTS ] = {
         (const Nvm_Block_t *)NVM_SLOT_ADDR( 0 ),
@@ -260,17 +348,24 @@ void NvParams_Init( void )
     uint32_t i;
 
     for ( i = 0u ; i < NVM_SLOTS ; ++i ) {
-        valid[ i ] = ( ( slot[ i ]->data.magic == NVM_MAGIC ) &&
-                       ( slot[ i ]->data.version == NVM_VERSION ) &&
-                       ( slot[ i ]->data.crc == nv_crc32( (const uint8_t *)slot[ i ]->data.params,
-                                                          sizeof( slot[ i ]->data.params ) ) ) ) ? 1u : 0u;
+        uint32_t version = slot[i]->data.version;
+        valid[i] = (slot[i]->data.magic == NVM_MAGIC) &&
+            (((version == NVM_VERSION) && (slot[i]->data.crc == nv_block_crc(&slot[i]->data))) ||
+             ((version == 4u) && (slot[i]->data.crc == nv_crc32(
+                 (const uint8_t *)slot[i]->data.params, NVM_V4_PARAM_BYTES))));
     }
 
-    /* Newest good block wins: with both slots valid the higher seq is the
+    /* Newest good block wins: with both slots valid wrap-aware sequence order identifies the
      * last completed Save (a Save that was interrupted mid-write leaves its
      * target slot CRC-invalid, so the previous slot still wins). */
     if ( valid[ 0 ] != 0u && valid[ 1 ] != 0u ) {
-        s_active_slot = ( slot[ 1 ]->data.seq > slot[ 0 ]->data.seq ) ? 1u : 0u;
+        /* A protected v5 record always wins over a legacy v4 record. */
+        if (slot[0]->data.version != slot[1]->data.version) {
+            s_active_slot = (slot[1]->data.version == NVM_VERSION) ? 1u : 0u;
+        } else {
+            uint32_t delta = slot[1]->data.seq - slot[0]->data.seq;
+            s_active_slot = (delta != 0u && delta < 0x80000000u) ? 1u : 0u;
+        }
     } else if ( valid[ 1 ] != 0u ) {
         s_active_slot = 1u;
     } else {
@@ -279,15 +374,52 @@ void NvParams_Init( void )
     s_active_valid = valid[ s_active_slot ];
 
     if ( s_active_valid != 0u ) {
+        uint32_t primask = __get_PRIMASK();
+
+        /* Replace the table inside a critical section. NvParams_Set() runs in
+         * the I2C slave ISR and writes s_cache one slot at a time, so an
+         * unprotected memcpy could leave a permanently torn table (old and new
+         * slots mixed) for every reader to snapshot - the generation bump that
+         * follows would then advertise that torn table as the current one.
+         * NvParams_Save() already guards its own snapshot the same way.
+         * Losing a concurrent one-slot ISR write here is CORRECT, not a bug:
+         * reload means "discard the RAM table and take the FLASH image".
+         *
+         * The bump is inside the region as well, so readers cannot observe the
+         * new generation together with the old (or a half-copied) table. */
+        __disable_irq();
         s_active_seq = slot[ s_active_slot ]->data.seq;
-        memcpy( s_cache, slot[ s_active_slot ]->data.params, sizeof( s_cache ) );
-    } else {
+        if ( slot[ s_active_slot ]->data.version == 4u ) {
+            uint32_t k;
+            /* A v4 record ends after its 36 slots; the rest of the slot is
+             * page padding. Slots appended since then take their factory
+             * defaults, never the padding bytes. */
+            memcpy( s_cache, slot[ s_active_slot ]->data.params, NVM_V4_PARAM_BYTES );
+            for ( k = NVM_V4_PARAM_COUNT ; k < NVM_PARAM_COUNT ; ++k ) {
+                s_cache[ k ] = s_defaults[ k ];
+            }
+        } else {
+            memcpy( s_cache, slot[ s_active_slot ]->data.params, sizeof( s_cache ) );
+        }
+        nv_cache_bump();
+        __set_PRIMASK( primask );
+        return NVM_OK;
+    }
+    return NVM_ERR_CRC; /* leave the RAM table untouched on reload failure */
+}
+
+void NvParams_Init(void)
+{
+    if (NvParams_Reload() != NVM_OK) {
         nv_load_defaults();
         s_active_seq = 0u;
-        /* First boot / both slots unusable: persist the defaults immediately
-         * so the store is valid (and no longer "unwritten") on every later
-         * power-up. Save() targets the (invalid) active slot, i.e. slot 0. */
         (void)NvParams_Save();
+    } else {
+        const Nvm_Block_t *active = (const Nvm_Block_t *)NVM_SLOT_ADDR(s_active_slot);
+        if (active->data.version == 4u) {
+            /* Copy-on-write migration: keep the old calibrated record intact. */
+            (void)NvParams_Save();
+        }
     }
 }
 
@@ -313,6 +445,12 @@ void NvParams_Set( uint8_t id, uint32_t val )
         return;
     }
     s_cache[ id ] = val;
+    nv_cache_bump();
+}
+
+uint32_t NvParams_GetCacheGeneration( void )
+{
+    return s_cache_gen;
 }
 
 int NvParams_Save( void )
@@ -327,10 +465,6 @@ int NvParams_Save( void )
 
     block.data.magic   = NVM_MAGIC;
     block.data.version = NVM_VERSION;
-    block.data.seq     = s_active_seq + 1u;
-    memcpy( block.data.params, s_cache, sizeof( s_cache ) );
-    block.data.crc     = nv_crc32( (const uint8_t *)block.data.params,
-                                   sizeof( block.data.params ) );
 
     /* Dual-slot power-fail strategy: always write the slot that does NOT
      * hold the newest good block. A reset mid-write only damages that
@@ -343,6 +477,15 @@ int NvParams_Save( void )
 
     primask = __get_PRIMASK();
     __disable_irq();
+
+    /* Snapshot the cache inside the critical section: the I2C slave ISR
+     * writes s_cache one slot at a time, so the FLASH image must capture a
+     * consistent table, not one mixing several in-flight host writes.
+     * (The FLASH erase/program/verify below is already IRQ-blocked: the
+     * CPU fetches its ISR code from the very array being programmed.) */
+    block.data.seq     = s_active_seq + 1u;
+    memcpy( block.data.params, s_cache, sizeof( s_cache ) );
+    block.data.crc     = nv_block_crc(&block.data);
 
     /* Unlock the FLASH interface (LL official sequence). */
     LL_FLASH_Unlock( FLASH );
@@ -445,5 +588,12 @@ int NvParams_Save( void )
 
 void NvParams_RestoreDefaults( void )
 {
+    uint32_t primask = __get_PRIMASK();
+
+    /* Same torn-table hazard as NvParams_Reload(): the ISR writes s_cache slot
+     * by slot, so the bulk replacement and the generation bump must be atomic
+     * with respect to it. */
+    __disable_irq();
     nv_load_defaults();
+    __set_PRIMASK( primask );
 }
