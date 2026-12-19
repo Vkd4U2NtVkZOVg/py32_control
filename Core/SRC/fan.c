@@ -7,7 +7,7 @@
  * requested target and slews the actual PWM compare toward it at
  * FAN_RAMP_MAX_PCT_PER_S %/s (time base: QOS_Tick_Get(), 1 kHz).
  * Fan_SetDutyPercentImmediate() writes the compare in the same call instead,
- * for the TEC protection paths (see fan.h).
+ * for the TEC protection paths and the power-up thermal precheck (see fan.h).
  */
 #include "fan.h"
 #include "qport_py32.h"
@@ -75,9 +75,11 @@ void Fan_SetEnabled(uint8_t enabled)
         LL_TIM_OC_SetCompareCH2(TIM3, 0U);
         /* Deliberate hard stop: the ONLY way to reach 0 % (nothing in the
          * firmware calls it). Re-anchor the slew state to 0 so a later enable
-         * resumes from where the fan physically is. */
+         * resumes from where the fan physically is, and restart the ramp
+         * clock at this instant (the elapsed-time budget must not count the
+         * time the fan spent parked). */
         s_ramp_duty  = 0U;
-        s_ramp_tick  = 0U;
+        s_ramp_tick  = QOS_Tick_Get();
     }
 }
 
@@ -118,11 +120,15 @@ static void fan_apply_pwm(uint8_t duty)
     LL_TIM_OC_SetCompareCH2(TIM3, compare);
 }
 
-/* Slews s_ramp_duty toward duty_percent by at most the rate limit scaled by
- * the time elapsed since the last call. The first call (tick delta >= ramp
- * period) reaches the target immediately so the fan never starts slower than
- * requested; a persistent writer that calls every 500 ms moves in bounded
- * steps and a one-off writer still completes its ramp on its own. */
+/* Slews s_ramp_duty toward duty_percent at no more than
+ * FAN_RAMP_MAX_PCT_PER_S: the step is the rate scaled by the time elapsed
+ * since the previous call. EVERY call is rate-limited - there is no jump
+ * path, whatever the writer's cadence. A longer gap simply allows a
+ * proportionally larger step (the rate over that elapsed time), never an
+ * instant step; a writer at the 1 s NVRAM CONTROL_PERIOD boundary or a task
+ * that resumes after a stall therefore still ramps from where the pin is.
+ * Callers that must land a duty in the same call (the TEC protection paths,
+ * the power-up thermal precheck) use Fan_SetDutyPercentImmediate(). */
 void Fan_SetDutyPercent(uint8_t duty_percent)
 {
     uint32_t now;
@@ -139,31 +145,22 @@ void Fan_SetDutyPercent(uint8_t duty_percent)
 
     now   = QOS_Tick_Get();
     delta = (uint32_t)( now - s_ramp_tick );
+    max_step = (uint32_t)( ( (uint32_t)FAN_RAMP_MAX_PCT_PER_S * delta ) / 1000u );
+    if ( max_step < 1u ) {
+        max_step = 1u;   /* at least 1 % per call so a 500 ms writer moves */
+    }
 
-    if ( ( s_ramp_tick == 0u ) || ( delta >= 1000u ) ) {
-        /* First call or long gap: jump straight to the target. A long gap
-         * means no writer has been active (e.g. boot before the scheduler
-         * tick is running, or a task stall), so ramping from a stale duty
-         * would add an artificial delay. */
-        s_ramp_duty = duty_percent;
-    } else {
-        max_step = (uint32_t)( ( (uint32_t)FAN_RAMP_MAX_PCT_PER_S *
-                                 delta ) / 1000u );
-        if ( max_step < 1u ) {
-            max_step = 1u;   /* at least 1 % per call so a 500 ms writer moves */
+    if ( duty_percent > s_ramp_duty ) {
+        if ( (uint32_t)( duty_percent - s_ramp_duty ) > max_step ) {
+            s_ramp_duty = (uint8_t)( s_ramp_duty + max_step );
+        } else {
+            s_ramp_duty = duty_percent;
         }
-        if ( duty_percent > s_ramp_duty ) {
-            if ( (uint32_t)( duty_percent - s_ramp_duty ) > max_step ) {
-                s_ramp_duty = (uint8_t)( s_ramp_duty + max_step );
-            } else {
-                s_ramp_duty = duty_percent;
-            }
-        } else if ( duty_percent < s_ramp_duty ) {
-            if ( (uint32_t)( s_ramp_duty - duty_percent ) > max_step ) {
-                s_ramp_duty = (uint8_t)( s_ramp_duty - max_step );
-            } else {
-                s_ramp_duty = duty_percent;
-            }
+    } else if ( duty_percent < s_ramp_duty ) {
+        if ( (uint32_t)( s_ramp_duty - duty_percent ) > max_step ) {
+            s_ramp_duty = (uint8_t)( s_ramp_duty - max_step );
+        } else {
+            s_ramp_duty = duty_percent;
         }
     }
     s_ramp_tick = now;

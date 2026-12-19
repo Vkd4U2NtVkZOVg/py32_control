@@ -751,11 +751,10 @@ static uint8_t tec_fan_duty_hysteresis( uint8_t demand )
  * hysteresis baseline to what was just written.
  *
  * Two reasons this bypasses the normal path:
- *   - Fan_SetDutyPercent() slews at FAN_RAMP_MAX_PCT_PER_S, and the control
- *     task re-commands every control period (< 1 s), so the "writer gap"
- *     fast path in fan.c never applies: a protection demand would crawl up
- *     at 30 %/s (30 -> 100 % takes ~2.5 s) exactly when full airflow is the
- *     point. Fan_SetDutyPercentImmediate() lands it now.
+ *   - Fan_SetDutyPercent() slews at FAN_RAMP_MAX_PCT_PER_S (every call is
+ *     rate-limited, whatever the writer's cadence): a protection demand
+ *     would crawl up at 2 %/s (30 -> 100 % takes ~35 s) exactly when full
+ *     airflow is the point. Fan_SetDutyPercentImmediate() lands it now.
  *   - s_fan_last_duty must describe the pin, otherwise the deadband above
  *     compares against a stale value after every protection excursion. */
 static void tec_fan_force( uint8_t duty_percent )

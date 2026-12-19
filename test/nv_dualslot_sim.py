@@ -25,11 +25,17 @@ import zlib
 NVM_MAGIC = 0x4E564433            # 'NVD3', must match nv_params.c
 SOURCE = (Path(__file__).resolve().parents[1] / 'Core/SRC/nv_params.c').read_text(encoding='utf-8')
 NVM_VERSION = int(re.search(r'#define NVM_VERSION\s+\((\d+)u\)', SOURCE)[1])
+# Legacy v4 records (magic NVD3, version 4) held only the first 36 slots and
+# their CRC-32 covered exactly those 36 words - not the current table size.
+V4_PARAM_COUNT = int(re.search(r'#define NVM_V4_PARAM_COUNT\s+\(\s*(\d+)u\s*\)', SOURCE)[1])
 HEADER = (Path(__file__).resolve().parents[1] / 'Core/INC/nv_params.h').read_text(encoding='utf-8')
 ENUM = re.search(r'typedef enum\s*\{(.*?)NV_PARAM_COUNT_MARKER', HEADER, re.S)[1]
 NVM_PARAM_COUNT = len(re.findall(r'^\s*NV_TEC_\w+', ENUM, re.M))
 BLOCK_SIZE = 256                  # 2 x 128-byte pages per slot
 SLOTS = 2
+# What the firmware's s_defaults[] would supply; the sim only needs a marker
+# distinct from real values (also used for slots added after a v4 record).
+DEFAULTS = [0xDEAD0000 + i for i in range(NVM_PARAM_COUNT)]
 
 # The C code computes CRC-32 over the raw in-memory params[] bytes
 # (little-endian Cortex-M). zlib.crc32 is the same reflected ISO-HDLC CRC.
@@ -39,10 +45,16 @@ assert zlib.crc32(b"123456789") == 0xCBF43926, "CRC-32 reference check"
 def block_image(seq, params, version=NVM_VERSION):
     """Serialize one slot image exactly like Nvm_Block_t (zero pad)."""
     img = struct.pack("<III", NVM_MAGIC, version, seq)
-    payload = struct.pack("<%dI" % NVM_PARAM_COUNT, *params)
-    checked = (struct.pack("<I", seq) if version == NVM_VERSION else b"") + payload
-    img += struct.pack("<I", zlib.crc32(checked) & 0xFFFFFFFF)
-    img += struct.pack("<%dI" % NVM_PARAM_COUNT, *params)
+    if version == 4:
+        # Genuine v4 record: 36 slots, CRC over those 144 bytes, zero padding.
+        payload = struct.pack("<%dI" % V4_PARAM_COUNT, *params[:V4_PARAM_COUNT])
+        img += struct.pack("<I", zlib.crc32(payload) & 0xFFFFFFFF)
+        img += payload
+    else:
+        payload = struct.pack("<%dI" % NVM_PARAM_COUNT, *params)
+        checked = struct.pack("<I", seq) + payload
+        img += struct.pack("<I", zlib.crc32(checked) & 0xFFFFFFFF)
+        img += payload
     assert len(img) <= BLOCK_SIZE
     return img.ljust(BLOCK_SIZE, b"\x00")
 
@@ -64,15 +76,23 @@ class Flash:
 
 
 def crc_ok(img):
-    """Validate one slot image the way NvParams_Init() does."""
+    """Validate one slot image the way NvParams_Reload() does."""
     magic, version, seq, crc = struct.unpack_from("<IIII", img, 0)
     if magic != NVM_MAGIC or version not in (4, NVM_VERSION):
         return False
+    if version == 4:
+        params = img[16:16 + 4 * V4_PARAM_COUNT]
+        return crc == (zlib.crc32(params) & 0xFFFFFFFF)
     params = img[16:16 + 4 * NVM_PARAM_COUNT]
-    return crc == (zlib.crc32((struct.pack("<I", seq) if version == NVM_VERSION else b"") + params) & 0xFFFFFFFF)
+    return crc == (zlib.crc32(struct.pack("<I", seq) + params) & 0xFFFFFFFF)
 
 
 def unpack_params(img):
+    version = struct.unpack_from("<I", img, 4)[0]
+    if version == 4:
+        # Slots added after v4 come from the defaults table, not the padding.
+        head = list(struct.unpack_from("<%dI" % V4_PARAM_COUNT, img, 16))
+        return head + DEFAULTS[V4_PARAM_COUNT:]
     return list(struct.unpack_from("<%dI" % NVM_PARAM_COUNT, img, 16))
 
 
@@ -97,7 +117,7 @@ def sim_init(flash):
     if valid[active]:
         return active, struct.unpack_from("<I", flash.read(active), 8)[0], \
             1, unpack_params(flash.read(active))
-    return active, 0, 0, [0xDEAD0000 + i for i in range(NVM_PARAM_COUNT)]  # defaults marker
+    return active, 0, 0, list(DEFAULTS)  # defaults marker
 
 
 def sim_save(flash, active, active_seq, active_valid, params, abort_at):
@@ -275,13 +295,16 @@ assert sim_init(f)[3] == p1
 f.mem[1][8] ^= 1
 assert sim_init(f)[3] == p0
 # v4 calibration survives copy-on-write migration, including interrupted saves.
+# A genuine v4 record carries only the first 36 slots; the slots appended
+# later come from the defaults table, never from the record's zero padding.
+v4_expected = p0[:V4_PARAM_COUNT] + DEFAULTS[V4_PARAM_COUNT:]
 f = Flash()
 f.program(0, block_image(99, p0, version=4))
 for step in ('erase_p0', 'erase_p1', 'prog_p0', 'prog_p1', 'verify', 'flip', None):
     g = Flash(); g.mem = [bytearray(x) for x in f.mem]
     active, seq, valid, values = sim_init(g)
     sim_save(g, active, seq, valid, values, step)
-    assert sim_init(g)[3] == p0
+    assert sim_init(g)[3] == v4_expected
 print('Metadata CRC, rollover and v4 migration tests passed')
 
 # Cut power after each programmed word (including header / sequence / CRC).

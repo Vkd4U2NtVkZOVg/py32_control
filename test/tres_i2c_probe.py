@@ -383,7 +383,7 @@ writes). A command is three bytes at register 0x0000: [0xA5][cmdId][param].
 Modes (mutually exclusive, all off by default):
   (none)       read-only probe: [1]..[4], then [5] skipped.
   --set NAME V write NVRAM slot NAME (case-insensitive, or slot number
-               0..35) with value V into the RAM cache, then read it back.
+               0..41) with value V into the RAM cache, then read it back.
                For the Q16 gain slots PID_KP/PID_KI/PID_KD a decimal value
                is converted automatically (e.g. 2.0 -> raw 131072); a plain
                integer is taken as the raw Q16 code. Add --save to also
@@ -398,8 +398,8 @@ Modes (mutually exclusive, all off by default):
                and verify every slot matches. Writes FLASH once per
                SAVE_PARAMS (page erase+program, ~10k cycles).
   --auth       AES challenge-response anti-clone check: write 16 random
-               bytes to the CHALLENGE window (0xD0), read the RESPONSE
-               window (0xE0) and verify AES-128-ECB(device_key, challenge)
+               bytes to the CHALLENGE window (0xD8), read the RESPONSE
+               window (0xE8) and verify AES-128-ECB(device_key, challenge)
                matches. Requires firmware built with TRES_AES_ENABLE=1 and
                the host cryptography library (pip3 install cryptography).
 
@@ -423,7 +423,9 @@ NVRAM parameter window (0x0100.., 4-byte big-endian per slot):
     CUR_FEEDFORWARD / CUR_DANGER (mA) current feedforward knee / overcurrent alarm
     FAN_MIN_RPM (RPM)                 fan fault threshold
     CONTROL_PERIOD (ms)               control task period
-    DAC_VREF / DAC_MAX_CTRL (mV)      DAC reference / control-window top
+    DAC_MAX_CTRL / DAC_MIN_CTRL (mV)  DAC control-window top (TEC off) /
+                                      bottom (full cooling)
+    DAC_STARTUP (%)                   first-enable anchor, % of full cooling
     FAN_TEMP_BASE / FAN_TEMP_FULL (mC) fan ramp start / full-speed hot temp
     FAN_DUTY_BASE (%)                 base airflow while TEC active
     CUR_SHUNT (uOhm) / CUR_AMP_GAIN (x1)
@@ -435,6 +437,12 @@ NVRAM parameter window (0x0100.., 4-byte big-endian per slot):
     ENV_COMP_TEMP (mC)                ambient above this raises the target
     SOC_TIGHTEN_TEMP / SOC_TIGHTEN_DELTA (mC)  SoC compensation
     COLD_SOURCE (-)                   cold-side source: 0=TEC_COLD ADC, 1=SDM845
+    RAMP_STEP (%)                     max duty change per control cycle
+    DEWPOINT_MARGIN (mC)              target floor = dew point + this
+    FF_GAIN (x1)                      common-mode feedforward %/degC (Q16)
+    HOT_FB_GAIN (x1) / HOT_FB_MAX (mC)  hot-side foldback gain (Q16) / max lift
+    FF_ENABLE (-)                     feedforward master switch (0 = PID only)
+    EN_OFF_PCT (%)                    duty below this drops TEC_VEN (anti-hiccup)
     TARGET_OFFSET (mC)                SIGNED, -20000..+20000, range-checked here
                                       before the write: real target = target +
                                       offset, so POSITIVE raises it and NEGATIVE
@@ -443,15 +451,20 @@ NVRAM parameter window (0x0100.., 4-byte big-endian per slot):
                                       firmware rejects anything outside +/-20000
                                       and falls back to 0, so this probe refuses
                                       such a value instead of sending it
+    PRECHECK_TEMP / PRECHECK_CLEAR (mC)  SDM845 thermal precheck: cool above /
+                                      clear at or below
+    PRECHECK_VMIN / PRECHECK_VMAX (mC)   AHT20 plausibility window (precheck)
+    PRECHECK_MAX_S (s)                give up precheck cooling after this
 
   Signed slots: the window is 4-byte unsigned, but TARGET_BASE,
-  TEMP_VALID_MIN and TEMP_VALID_MAX are SIGNED int32 milli-degC (two's
-  complement on the wire). Pass a negative decimal such as -20000 to --set;
-  --dump and the probe display them as negative. Every other slot is
-  non-negative by construction.
+  TEMP_VALID_MIN, TEMP_VALID_MAX, TARGET_OFFSET and the four PRECHECK
+  temperature slots (PRECHECK_TEMP, PRECHECK_CLEAR, PRECHECK_VMIN,
+  PRECHECK_VMAX) are SIGNED int32 milli-degC (two's complement on the wire).
+  Pass a negative decimal such as -20000 to --set; --dump and the probe
+  display them as negative. Every other slot is non-negative by construction.
 
 Examples:
-  python3 tres_i2c_probe.py                              # safe read-only probe (bus 1)
+  python3 tres_i2c_probe.py                              # safe read-only probe (bus 3)
   python3 tres_i2c_probe.py --set TARGET_BASE 35000       # RAM only
   python3 tres_i2c_probe.py --set COLD_SOURCE 1 --save    # SDM845, FLASH
   python3 tres_i2c_probe.py --set PID_KP 2.0 --save       # KP=2.0 (auto Q16)
@@ -478,8 +491,8 @@ Prerequisites:
         description=description,
         epilog=epilog,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--bus", type=int, default=1, metavar="N",
-                    help="Linux I2C bus number (default: 1)")
+    ap.add_argument("--bus", type=int, default=3, metavar="N",
+                    help="Linux I2C bus number (default: 3)")
     ap.add_argument("--addr", default="0x50", metavar="ADDR",
                     help="7-bit slave address, decimal or hex (default: 0x50)")
     mode = ap.add_mutually_exclusive_group()
@@ -496,7 +509,7 @@ Prerequisites:
     mode.add_argument("--set", nargs=2, metavar=("NAME", "VALUE"),
                       help="write one NVRAM slot into the RAM cache. NAME is a "
                            "slot name from the list below (case-insensitive, "
-                           "e.g. TARGET_BASE) or a slot number 0..35; VALUE "
+                           "e.g. TARGET_BASE) or a slot number 0..41; VALUE "
                            "is decimal or hex. Persist with --save.")
     mode.add_argument("--auth", action="store_true",
                       help="AES challenge-response: write 16 random bytes to "

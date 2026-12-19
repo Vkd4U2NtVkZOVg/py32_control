@@ -6,16 +6,18 @@ i2cget/i2cset-style access to the PY32F030 TRES register file
 temperature window at 0x20 (publishes only on a complete single-
 transaction write of all 4 bytes from the window base).
 
-Protocol (tres_i2c_slave.h):
-  write: [regPtr] [data ...]      first byte selects the register pointer,
-                                  following bytes are data (auto-advance).
-  read : [regPtr] (write) RS [data ...]   register pointer auto-increments.
+Protocol (tres_i2c_slave.h, v6 - 16-bit word address):
+  write: [ADDR_MSB][ADDR_LSB] [data ...]   two address bytes select the
+                                  register pointer, following bytes are data
+                                  (auto-advance).
+  read : [ADDR_MSB][ADDR_LSB] (write) RS [data ...]
+                                  register pointer auto-increments.
 
 Registers:
   0x00 CMD          W 3-byte command mailbox ([0xA5][cmd][param]) - see
                     tres_i2c_probe.py, not used here.
   0x10 STATUS       R   0x11 RETRIES R   0x12 PINS R
-  0x13 LASTERR      R   0x14 VERSION R (0x05)
+  0x13 LASTERR      R   0x14 VERSION R (0x06)
   0x20 SDM845_TEMP  RW 4-byte window: SDM845 temperature as int32
                     milli-degrees Celsius, MSB first (big endian). The value
                     publishes atomically once all 4 bytes have landed.
@@ -48,7 +50,7 @@ TRES_REG_VERSION = 0x14
 TRES_REG_SDM845_TEMP = 0x20
 TRES_REG_SDM845_TEMP_LEN = 4
 
-TRES_IF_VERSION = 0x05
+TRES_IF_VERSION = 0x06
 
 # milli-degree Celsius values exercised by the "test" subcommand: negative
 # (two's complement over the bus), zero, and positive extremes.

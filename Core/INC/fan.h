@@ -10,15 +10,18 @@
  * Fan_SetDutyPercent() applies a rate-limited soft ramp on top of the raw
  * compare write: a requested duty is slewed toward the target at no more
  * than FAN_RAMP_MAX_PCT_PER_S per second, using the 1 kHz QOS_Tick_Get()
- * time base. Ordinary writers (the TEC hot-side ramp, boot code) therefore
- * reach the fan through the same smooth ramp instead of an audible step.
+ * time base. EVERY call is rate-limited (no first-call / long-gap jump), so
+ * the TEC hot-side ramp reaches the fan through the same smooth ramp at any
+ * control period instead of an audible step.
  *
  * Fan_SetDutyPercentImmediate() bypasses the slew and lands the requested
- * duty in this call. It is reserved for the TEC protection paths (overtemp,
- * invalid sensor, overcurrent, stalled fan): they re-command every control
- * period, so the >= 1 s "writer gap" fast path of the soft ramp never
- * applies to them and the protection demand would crawl up at 30 %/s
- * (30 -> 100 % takes ~2.5 s) exactly when full airflow is the point.
+ * duty in this call. It is reserved for the paths where the full airflow is
+ * the point right now: the TEC protection paths (overtemp, invalid sensor,
+ * overcurrent, stalled fan) and the power-up thermal precheck, which commands
+ * 100 % unconditionally as soon as it is entered and drops straight back to
+ * the base airflow when it passes (no slow ramp-down). Through the soft ramp
+ * those demands would crawl up/down at FAN_RAMP_MAX_PCT_PER_S (2 %/s:
+ * 30 -> 100 % takes ~35 s) exactly when they must not wait.
  *
  * Fan power rail and duty floor:
  *  - Fan_Init() only powers the rail (FAN_PWR_EN, active-high). The fan's

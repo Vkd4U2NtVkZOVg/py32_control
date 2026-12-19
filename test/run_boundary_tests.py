@@ -101,12 +101,13 @@ typedef Handler *qSM_Handler_t;
 static int stBootSuccess, stPwrPress, stStage2Wait, stStage3Wait,
     stStage4Wait, stStage5Wait, stBootReset, stStrapFail;
 static struct { uint8_t stateId, retryCount; } s_boot;
-static int seen;
+static int seen;        /* stage-1 banner latch (and stage 3..5 latches) */
+static int som_booted;  /* SOM_BOOTED pin level                          */
 static unsigned fan_duty_writes;
 static const char SDM845_CMD_ACCOUNT[] = "account";
 static const char SDM845_CMD_PASSWORD[] = "password";
 static const char SDM845_CMD_AMIXER[] = "amixer";
-static int LL_GPIO_IsInputPinSet(int p, int n) { return seen; }
+static int LL_GPIO_IsInputPinSet(int p, int n) { (void)p; (void)n; return som_booted; }
 static int Sdm845_Detect_IsStage1Seen(void) { return seen; }
 static int Sdm845_Detect_IsBooted(void) { return seen; }
 static int Sdm845_Detect_IsStage3Seen(void) { return seen; }
@@ -135,13 +136,24 @@ int main(void) {
         seen = 0; cb[i](&h); assert(h.NextState == &stStrapFail);
         seen = 1; cb[i](&h); assert(h.NextState == next[i]);
     }
-    seen = 0; s_boot.retryCount = 0; st_BootCheck_Cb(&h);
+    seen = 0; som_booted = 0; s_boot.retryCount = 0; st_BootCheck_Cb(&h);
     assert(h.NextState == &stBootReset);
     s_boot.retryCount = 3; st_BootCheck_Cb(&h);
     assert(h.NextState == &stStrapFail);
     seen = 1; st_BootCheck_Cb(&h); assert(h.NextState == &stStage2Wait);
+    /* Poll branch (Signal is neither ENTRY nor TIMEOUT): SOM_BOOTED high
+     * alone satisfies stage 1 immediately - no banner, no waiting out the
+     * 15 s timeout. */
+    h.Signal = 0; h.NextState = NULL;
+    seen = 0; som_booted = 1;
+    st_BootCheck_Cb(&h); assert(h.NextState == &stStage2Wait);
+    som_booted = 0; h.NextState = NULL;
+    st_BootCheck_Cb(&h); assert(h.NextState == NULL);
+    /* The timeout delivery keeps the same condition. */
+    h.Signal = SDM845_TIMEOUT; som_booted = 1; h.NextState = NULL;
+    st_BootCheck_Cb(&h); assert(h.NextState == &stStage2Wait);
     st_PowerOnWait_Cb(&h); assert(h.NextState == &stBootSuccess);
-    seen = 0; st_PowerOnWait_Cb(&h); assert(h.NextState == &stPwrPress);
+    som_booted = 0; st_PowerOnWait_Cb(&h); assert(h.NextState == &stPwrPress);
 
     /* STRAP_FAIL must not command the fan: the TEC loop owns it and keeps
      * regulating in this state. A duty write here only went through the slew
@@ -194,8 +206,12 @@ uint32_t NvParams_Get(uint8_t id) { return nv[ id ]; }
 uint32_t NvParams_GetDefault(uint8_t id) { return nv_def[ id ]; }
 static void Pin_PwrKey(int p) { (void)p; }
 static void Pin_RstKey(int p) { (void)p; }
+static int fan_ramp_calls;
+static int fan_min_duty = 5;   /* NV_TEC_FAN_DUTY_BASE stand-in */
 static void Fan_SetEnabled(int on) { fan_enabled = on; }
-static void Fan_SetDutyPercent(int d) { fan_duty = d; }
+static void Fan_SetDutyPercent(int d) { fan_duty = d; ++fan_ramp_calls; }
+static void Fan_SetDutyPercentImmediate(int d) { fan_duty = d; }
+static int Fan_GetMinDutyPercent(void) { return fan_min_duty; }
 static int32_t AHT20_Get_LastTempMilliCelsius(void) { return ambient_mc; }
 
 /* Same numbers as s_defaults[] in nv_params.c. */
@@ -241,12 +257,17 @@ int main(void) {
     defaults_init();
     nv_reset_good();
 
-    /* 1. Cool board: boots on the first poll, never runs the fan. */
+    /* 1. Cool board: the fan runs at 100 % from the precheck's ENTRY
+     *    (unconditional power-up cooling, immediate write - not the ramp);
+     *    the first poll passes and the fan drops STRAIGHT to the base
+     *    airflow - no ramp-down. */
     precheck_params_load();
     precheck_enter(&h);
     assert(fan_enabled == 1);
+    assert(fan_duty == 100);
     assert(precheck_poll(&h, 65000) == 1);
-    assert(fan_duty == 0);
+    assert(fan_duty == fan_min_duty);
+    assert(fan_ramp_calls == 0);   /* precheck never uses the ramped writer */
 
     /* 2. Hysteresis: 75 C starts cooling, 65 C is inside the band and keeps
      *    cooling, exactly CLEAR releases. */
@@ -255,7 +276,9 @@ int main(void) {
     assert(fan_duty == 100);
     assert(s_boot.precheckCooling == 1u);
     assert(precheck_poll(&h, 65000) == 0);
+    assert(fan_duty == 100);                    /* still cooling: 100 %     */
     assert(precheck_poll(&h, 60000) == 1);
+    assert(fan_duty == fan_min_duty);           /* safe: straight to base   */
 
     /* 3. clear > temp would pass instantly at 75 C; the loader must fall back
      *    to the defaults (70/60) and therefore keep cooling. */
@@ -290,8 +313,11 @@ int main(void) {
     precheck_params_load();
     precheck_enter(&h);
     assert(precheck_poll(&h, 75000) == 0);
+    assert(fan_duty == 100);
     assert(precheck_poll(&h, 75000) == 1);
     assert(s_boot.thermalReady == 1u);
+    assert(fan_duty == fan_min_duty);           /* fail-open also drops to base */
+    assert(fan_ramp_calls == 0);   /* still only the immediate precheck write */
 }
 '''
     src = read('Core/SRC/aht20_task.c')
@@ -358,7 +384,7 @@ int main(void) {
     # Sensor block snapshot: the four live values are latched once per read
     # transaction, so a task update between two bytes cannot splice halves of
     # two samples (65530 mC -> 65540 mC used to read back as 4 mC).
-    yield 'sensor_snapshot', COMMON + '#include "tres_i2c_slave.h"\n' + '''
+    yield 'sensor_snapshot', COMMON + '#include "tres_i2c_slave.h"\n#include "tres_cmd.h"\n' + '''
 static uint16_t s_snap_rpm;
 static int32_t s_snap_cold_mc, s_snap_hot_mc, s_snap_dew_mc;
 static volatile uint32_t s_temp_raw;
@@ -374,16 +400,17 @@ static uint8_t TecControl_GetAlarm(void) { return 0; }
 static int AHT20_Get_LastStatus(void) { return 0; }
 static uint8_t Fan_GetDutyPercent(void) { return 0; }
 static uint8_t TecControl_GetDacPercent(void) { return 0; }
-static uint8_t TRES_Cmd_StatusByte(void) { return 0; }
-static uint8_t TRES_Cmd_Retries(void) { return 0; }
+/* Not static: tres_cmd.h (now included for the real TRES_IF_VERSION)
+ * declares the TRES_Cmd_* hooks with external linkage, and nv_params.h
+ * (pulled in by tres_i2c_slave.h) does the same for NvParams_Get; GCC/Clang
+ * reject a static definition after those prototypes. */
+uint8_t TRES_Cmd_StatusByte(void) { return 0; }
+uint8_t TRES_Cmd_Retries(void) { return 0; }
 static uint8_t TRES_Seq_GetPinsSnapshot(void) { return 0; }
-static uint8_t TRES_Cmd_LastErr(void) { return 0; }
-static uint8_t TRES_Cmd_Completed(void) { return 0; }
+uint8_t TRES_Cmd_LastErr(void) { return 0; }
+uint8_t TRES_Cmd_Completed(void) { return 0; }
 static uint8_t USART2_DMA_GetOverruns(void) { return 0; }
-/* Not static: nv_params.h (pulled in by tres_i2c_slave.h) declares it with
- * external linkage, and GCC/Clang reject a static definition after that. */
 uint32_t NvParams_Get(uint8_t id) { (void)id; return 0; }
-#define TRES_IF_VERSION 5u
 ''' + function(src, 'Reg_LatchSensorBlock') + function(src, 'Reg_Read') + '''
 static int32_t rd32(uint8_t base)
 {
@@ -415,7 +442,7 @@ int main(void) {
     assert(Reg_Read(TRES_REG_UID + 11) == 0xBB);
     assert(TRES_REG_UID + TRES_REG_UID_LEN == TRES_REG_BOOTSTATE);
     assert(Reg_Read(TRES_REG_VERSION) == TRES_IF_VERSION);
-    assert(TRES_IF_VERSION == 0x05u);
+    assert(TRES_IF_VERSION == 0x06u);
 }
 '''
     # UID window, end to end: the init-time cache path (LL_GetUID_Word* ->
@@ -445,8 +472,14 @@ static I2C_Fake_t s_i2c;
 #define I2C_SR1_OVR   (1u << 11)
 #define I2C_SR2_TRA   (1u << 2)
 static uint8_t s_master_byte;      /* the byte the fake master is sending    */
+static uint8_t s_tx_bytes[ 16 ];   /* bytes the slave queued for the master  */
+static uint8_t s_tx_count;
 static uint8_t LL_I2C_ReceiveData8(void *p) { (void)p; return s_master_byte; }
-static void LL_I2C_TransmitData8(void *p, uint8_t b) { (void)p; (void)b; }
+static void LL_I2C_TransmitData8(void *p, uint8_t b)
+{
+    (void)p;
+    if ( s_tx_count < (uint8_t)sizeof( s_tx_bytes ) ) s_tx_bytes[ s_tx_count++ ] = b;
+}
 static void LL_I2C_ClearFlag_BERR(void *p) { (void)p; }
 static void LL_I2C_ClearFlag_ARLO(void *p) { (void)p; }
 static void LL_I2C_ClearFlag_OVR(void *p)  { (void)p; }
@@ -489,22 +522,24 @@ static uint8_t TecControl_GetAlarm(void) { return 0; }
 static int AHT20_Get_LastStatus(void) { return 0; }
 static uint8_t Fan_GetDutyPercent(void) { return 0; }
 static uint8_t TecControl_GetDacPercent(void) { return 0; }
-static uint8_t TRES_Cmd_StatusByte(void) { return 0; }
-static uint8_t TRES_Cmd_Retries(void) { return 0; }
+/* Not static: tres_cmd.h and nv_params.h declare these hooks with external
+ * linkage, and GCC/Clang reject a static definition after the prototypes. */
+uint8_t TRES_Cmd_StatusByte(void) { return 0; }
+uint8_t TRES_Cmd_Retries(void) { return 0; }
 static uint8_t TRES_Seq_GetPinsSnapshot(void) { return 0; }
-static uint8_t TRES_Cmd_LastErr(void) { return 0; }
-static uint8_t TRES_Cmd_Completed(void) { return 0; }
+uint8_t TRES_Cmd_LastErr(void) { return 0; }
+uint8_t TRES_Cmd_Completed(void) { return 0; }
 static uint8_t USART2_DMA_GetOverruns(void) { return 0; }
 uint32_t NvParams_Get(uint8_t id) { (void)id; return 0; }
 
 /* --- ISR call-outs ------------------------------------------------------- */
 static uint8_t  s_posted_cmd, s_posted_param, s_posted_bad_magic, s_nv_set;
-static void TRES_Cmd_PostFromISR(uint8_t cmd, uint8_t param)
+void TRES_Cmd_PostFromISR(uint8_t cmd, uint8_t param)
 {
     s_posted_cmd = cmd; s_posted_param = param;
 }
-static void TRES_Cmd_PostBadMagicFromISR(void) { s_posted_bad_magic = 1u; }
-static void NvParams_Set(uint8_t slot, uint32_t v) { (void)slot; (void)v; s_nv_set = 1u; }
+void TRES_Cmd_PostBadMagicFromISR(void) { s_posted_bad_magic = 1u; }
+void NvParams_Set(uint8_t slot, uint32_t v) { (void)slot; (void)v; s_nv_set = 1u; }
 
 /* --- UID source: the three HAL getters ---------------------------------- */
 static uint32_t s_uid_words[ 3 ];
@@ -584,6 +619,44 @@ int main(void) {
      * a burst into the UID window is treated the same way (ignored), which
      * is what "read-only" has to mean for a region with no staging buffer. */
     assert(s_regPtr == TRES_REG_UID);
+
+    /* 4. Read path: the TXE prefetch queues one byte past the last byte the
+     *    master clocks. The AF handler takes that extra pointer advance back,
+     *    so after N bytes the pointer rests on the next UNREAD byte
+     *    (AT24C1024 semantics) and a second read without rewriting the
+     *    pointer continues exactly where the first one stopped. */
+    {
+        uint8_t i;
+        s_tx_count = 0u;
+        s_i2c.SR2 = I2C_SR2_TRA;            /* master read                    */
+        s_i2c.SR1 = I2C_SR1_ADDR;
+        I2C1_IRQHandler();                  /* ADDR: byte 0 queued            */
+        for ( i = 0u; i < 4u; ++i ) {       /* 4 bytes clocked -> 4 TXE       */
+            s_i2c.SR1 = I2C_SR1_TXE;
+            I2C1_IRQHandler();
+        }
+        s_i2c.SR1 = I2C_SR1_AF;             /* master NACKs the 4th byte      */
+        I2C1_IRQHandler();
+        s_i2c.SR1 = I2C_SR1_STOPF;
+        I2C1_IRQHandler();
+        assert(s_tx_count == 5u);           /* 4 read + 1 prefetched          */
+        assert(s_tx_bytes[ 0 ] == 0xA1u && s_tx_bytes[ 3 ] == 0xD4u);
+        assert(s_regPtr == (uint16_t)( TRES_REG_UID + 4u ));   /* next unread */
+
+        /* Second read, no pointer rewrite: starts at UID+4 (0xE5), not +5. */
+        s_tx_count = 0u;
+        s_i2c.SR2 = I2C_SR2_TRA;
+        s_i2c.SR1 = I2C_SR1_ADDR;
+        I2C1_IRQHandler();
+        s_i2c.SR1 = I2C_SR1_TXE;            /* the one byte the master clocks */
+        I2C1_IRQHandler();
+        s_i2c.SR1 = I2C_SR1_AF;
+        I2C1_IRQHandler();
+        s_i2c.SR1 = I2C_SR1_STOPF;
+        I2C1_IRQHandler();
+        assert(s_tx_bytes[ 0 ] == 0xE5u);
+        assert(s_regPtr == (uint16_t)( TRES_REG_UID + 5u ));
+    }
 }
 '''
     src = read('Core/SRC/tres_cmd.c')
@@ -684,14 +757,26 @@ int main(void) {
 ''' + layout + '''
 static Nvm_Block_t storage[2];
 #define NVM_SLOT_ADDR(i) ((uintptr_t)&storage[i])
+/* Stand-in for the production defaults table: the v4 migration fills the
+ * slots added after v4 from it. */
+static const uint32_t s_defaults[ NVM_PARAM_COUNT ];
 ''' + function(src, 'nv_crc32') + function(src, 'nv_block_crc') + function(src, 'NvParams_Reload') + '''
 static void record(unsigned i, uint32_t seq, uint32_t value, uint32_t version) {
+    unsigned j;
+    memset(&storage[i], 0, sizeof(storage[i]));
     storage[i].data.magic = NVM_MAGIC;
     storage[i].data.version = version;
     storage[i].data.seq = seq;
-    for (unsigned j = 0; j < NVM_PARAM_COUNT; ++j) storage[i].data.params[j] = value;
-    storage[i].data.crc = version == 5 ? nv_block_crc(&storage[i].data) :
-        nv_crc32((uint8_t *)storage[i].data.params, sizeof(storage[i].data.params));
+    for (j = 0; j < NVM_PARAM_COUNT; ++j) storage[i].data.params[j] = value;
+    if (version == 5) {
+        storage[i].data.crc = nv_block_crc(&storage[i].data);
+    } else {
+        /* Genuine v4 image: only the first 36 slots existed, the CRC covered
+         * those 144 bytes, and the rest of the slot is zero padding. */
+        for (j = NVM_V4_PARAM_COUNT; j < NVM_PARAM_COUNT; ++j) storage[i].data.params[j] = 0;
+        storage[i].data.crc = nv_crc32((uint8_t *)storage[i].data.params,
+                                       NVM_V4_PARAM_BYTES);
+    }
 }
 int main(void) {
     s_cache[0] = 123;
@@ -703,7 +788,13 @@ int main(void) {
     record(0, 999999, 300, 4); record(1, 1, 400, 5);
     assert(NvParams_Reload() == 0 && s_cache[0] == 400);
     memset(&storage[1], 0xff, sizeof(storage[1]));
+    /* A real v4 record (36-slot CRC, zero padding) must still be accepted and
+     * migrated: slots 0..35 from the record, slots added later from the
+     * defaults - the padding bytes must NOT leak into them. */
     assert(NvParams_Reload() == 0 && s_cache[0] == 300);
+    assert(s_cache[NVM_V4_PARAM_COUNT - 1u] == 300);
+    assert(s_cache[NVM_V4_PARAM_COUNT] == s_defaults[NVM_V4_PARAM_COUNT]);
+    assert(s_cache[NVM_PARAM_COUNT - 1u] == s_defaults[NVM_PARAM_COUNT - 1u]);
 }
 '''
     src = read('Core/SRC/mcp4725.c')

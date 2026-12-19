@@ -117,6 +117,17 @@ _Static_assert( sizeof( Nvm_Block_t ) == NVM_BLOCK_SIZE,
 _Static_assert( ( NVM_SLOTS * NVM_BLOCK_SIZE ) <= 4096u,
                 "dual-slot NVM store exceeds the reserved 4 KB sector" );
 
+/* Legacy v4 records (magic NVD3, version 4 - written by the v4 firmware up
+ * to 8a05df7) held 36 parameter slots and their CRC-32 covered exactly those
+ * 36 words (144 bytes). The table has grown since, so sizeof(params) is NOT
+ * the length that record used: hashing the current size would run into the
+ * v4 record's zero padding and never match, silently discarding a valid
+ * calibration. Pin the legacy length here instead. */
+#define NVM_V4_PARAM_COUNT  ( 36u )
+#define NVM_V4_PARAM_BYTES  ( NVM_V4_PARAM_COUNT * 4u )
+_Static_assert( NVM_V4_PARAM_COUNT <= NVM_PARAM_COUNT,
+                "a v4 record cannot hold more slots than the current table" );
+
 /*============================================================================*/
 /* RAM cache + defaults                                                        */
 /*============================================================================*/
@@ -341,7 +352,7 @@ int NvParams_Reload( void )
         valid[i] = (slot[i]->data.magic == NVM_MAGIC) &&
             (((version == NVM_VERSION) && (slot[i]->data.crc == nv_block_crc(&slot[i]->data))) ||
              ((version == 4u) && (slot[i]->data.crc == nv_crc32(
-                 (const uint8_t *)slot[i]->data.params, sizeof(slot[i]->data.params)))));
+                 (const uint8_t *)slot[i]->data.params, NVM_V4_PARAM_BYTES))));
     }
 
     /* Newest good block wins: with both slots valid wrap-aware sequence order identifies the
@@ -378,7 +389,18 @@ int NvParams_Reload( void )
          * new generation together with the old (or a half-copied) table. */
         __disable_irq();
         s_active_seq = slot[ s_active_slot ]->data.seq;
-        memcpy( s_cache, slot[ s_active_slot ]->data.params, sizeof( s_cache ) );
+        if ( slot[ s_active_slot ]->data.version == 4u ) {
+            uint32_t k;
+            /* A v4 record ends after its 36 slots; the rest of the slot is
+             * page padding. Slots appended since then take their factory
+             * defaults, never the padding bytes. */
+            memcpy( s_cache, slot[ s_active_slot ]->data.params, NVM_V4_PARAM_BYTES );
+            for ( k = NVM_V4_PARAM_COUNT ; k < NVM_PARAM_COUNT ; ++k ) {
+                s_cache[ k ] = s_defaults[ k ];
+            }
+        } else {
+            memcpy( s_cache, slot[ s_active_slot ]->data.params, sizeof( s_cache ) );
+        }
         nv_cache_bump();
         __set_PRIMASK( primask );
         return NVM_OK;

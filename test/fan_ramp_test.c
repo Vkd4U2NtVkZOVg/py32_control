@@ -61,18 +61,18 @@ static uint32_t expected_compare(uint32_t duty)
 
 /* One 500 ms control cycle's worth of slew, derived from the production rate
  * limit. fan.c floors the step at 1 % so even a very slow rate still moves. */
-static uint32_t slew_step_500ms(void)
+static uint32_t slew_step_ms(uint32_t ms)
 {
-    uint32_t step = ((uint32_t)FAN_RAMP_MAX_PCT_PER_S * 500u) / 1000u;
+    uint32_t step = ((uint32_t)FAN_RAMP_MAX_PCT_PER_S * ms) / 1000u;
     return (step < 1u) ? 1u : step;
 }
 
-/* The duty one rate-limited 500 ms call moves from `from` toward `to` - the
- * same arithmetic Fan_SetDutyPercent() applies, including landing exactly on
- * the target instead of stepping past it. */
-static uint32_t slew_after_500ms(uint32_t from, uint32_t to)
+/* The duty one rate-limited call after `ms` elapsed moves from `from` toward
+ * `to` - the same arithmetic Fan_SetDutyPercent() applies, including landing
+ * exactly on the target instead of stepping past it. */
+static uint32_t slew_after_ms(uint32_t from, uint32_t to, uint32_t ms)
 {
-    uint32_t step = slew_step_500ms();
+    uint32_t step = slew_step_ms(ms);
 
     if (to > from) {
         return ((from + step) > to) ? to : (from + step);
@@ -81,6 +81,11 @@ static uint32_t slew_after_500ms(uint32_t from, uint32_t to)
         return ((from - step) < to) ? to : (from - step);
     }
     return from;
+}
+
+static uint32_t slew_after_500ms(uint32_t from, uint32_t to)
+{
+    return slew_after_ms(from, to, 500u);
 }
 
 int main(void)
@@ -104,14 +109,16 @@ int main(void)
     assert(Fan_GetMinDutyPercent() == 30u);
     assert(s_compare == expected_compare(30u));
 
-    /* The TEC loop's first command then lands (first-call fast path); park the
-     * floor at 0 for the ordinary slew cases below. */
+    /* A call that asks for the duty already on the pin is a no-op whatever
+     * the elapsed time (the ramp is a rate limit, not a forced move); park
+     * the floor at 0 for the ordinary slew cases below. */
     s_tick = 600u;
     Fan_SetDutyPercent(30u);
     assert(s_compare == expected_compare(30u));
     Fan_SetMinDutyPercent(0u);
 
-    /* A long writer gap jumps to 100 %, then the descent is rate-limited:
+    /* After a long writer gap the ramp budget (elapsed time x rate) covers
+     * the whole distance, so 100 % is reached; the descent is rate-limited:
      * every 500 ms call moves by exactly one step of the production rate and
      * the last one lands ON the target instead of stepping past it. The step
      * is derived from FAN_RAMP_MAX_PCT_PER_S (fed from fan.h), so this case
@@ -139,30 +146,41 @@ int main(void)
     s_tick += 500u; Fan_SetDutyPercent(32u);
     assert(s_compare == expected_compare(slew_after_500ms(30u, 32u)));
 
-    /* Long gap jumps straight to the target (a stalled writer must not make
-     * the fan crawl; it restarts from where the fan physically is). */
+    /* A writer at the 1 s NVRAM CONTROL_PERIOD boundary gets the ramp too:
+     * a delta of 1000 ms moves by the rate-limited step, never a jump to the
+     * target (the gross-typo guard caps the rate at 60 %/s, so 10 -> 100
+     * cannot land in one call). */
+    Fan_SetDutyPercentImmediate(10u);
+    assert(s_compare == expected_compare(10u));
+    s_tick += 1000u;
+    Fan_SetDutyPercent(100u);
+    assert(s_compare == expected_compare(slew_after_ms(10u, 100u, 1000u)));
+    assert(s_compare != expected_compare(100u));
+
+    /* Long gap: the elapsed time x rate exceeds the remaining distance, so
+     * the rate limit itself lands on the target (no separate jump path). */
     s_tick += 100000u;   /* +100 s */
     Fan_SetDutyPercent(60u);
     assert(s_compare == expected_compare(60u));
 
     /* Disabled fan: the compare is forced to 0 AND the slew state is
-     * re-anchored to 0, so the pin really is at 0 % while disabled. A later
-     * enable must therefore land its first request instead of stepping the
-     * pin to the stale slewed value held before the disable. */
-    s_tick += 100000u;                    /* long gap: park at 100 % */
+     * re-anchored to 0 (ramp clock restarted), so the pin really is at 0 %
+     * while disabled. A later enable ramps from that 0 % at the production
+     * rate - the parked time does not count as ramp budget. */
+    s_tick += 100000u;                    /* long gap: the ramp reaches 100 % */
     Fan_SetDutyPercent(100u);
     assert(s_compare == expected_compare(100u));
     Fan_SetEnabled(0);
     assert(s_compare == 0u);
     Fan_SetEnabled(1);
     s_tick += 500u;
-    Fan_SetDutyPercent(30u);              /* lands at 30 % without the re-anchor */
-    assert(s_compare == expected_compare(30u));
+    Fan_SetDutyPercent(30u);              /* ramps from the re-anchored 0 */
+    assert(s_compare == expected_compare(slew_after_500ms(0u, 30u)));
 
     /* From the re-anchored state the ordinary slew applies again. */
     s_tick += 500u;
     Fan_SetDutyPercent(0u);
-    assert(s_compare == expected_compare(slew_after_500ms(30u, 0u)));
+    assert(s_compare == expected_compare(slew_after_500ms(slew_after_500ms(0u, 30u), 0u)));
 
     /* Protection writer: lands in the same call and re-anchors the slew
      * state, so the next normal write ramps from the forced duty (100) and
@@ -174,9 +192,9 @@ int main(void)
     Fan_SetDutyPercent(40u);
     assert(s_compare == expected_compare(slew_after_500ms(100u, 40u)));
 
-    /* Clamp >100 input to 100; a long gap (>= 1 s with no writer) jumps
-     * straight to the (clamped) target so a stalled writer cannot stall the
-     * ramp. */
+    /* Clamp >100 input to 100. The 1 s gap gives a one-second rate budget,
+     * which covers the remaining step left by the previous 500 ms slew - no
+     * special jump path involved. */
     s_tick += 1000u;
     Fan_SetDutyPercent(250u);
     assert(s_compare == expected_compare(100u));
@@ -187,8 +205,8 @@ int main(void)
     Fan_SetMinDutyPercent(30u);
     assert(Fan_GetMinDutyPercent() == 30u);
     s_tick += 1000u;
-    Fan_SetDutyPercent(0u);
-    assert(s_compare == expected_compare(30u));           /* floored, not 0  */
+    Fan_SetDutyPercent(0u);                 /* target floored to 30, ramped  */
+    assert(s_compare == expected_compare(slew_after_ms(100u, 30u, 1000u)));
     s_tick += 1000u;
     Fan_SetDutyPercentImmediate(0u);
     assert(s_compare == expected_compare(30u));           /* floored, not 0  */

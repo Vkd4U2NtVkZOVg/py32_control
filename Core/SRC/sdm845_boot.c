@@ -236,11 +236,16 @@ static qSM_Status_t st_ThermalPrecheck_Cb( qSM_Handler_t h )
             s_boot.precheckCooling = 0u;
             Pin_PwrKey( 0u );
             Pin_RstKey( 0u );
-            /* The precheck needs the fan at full speed to cool the enclosure
-             * BEFORE the SoC/TEC start. The PY32 owns the PWM exclusively,
-             * so enable it before the timeout branch writes the fan duty.
-             * The TEC loop enables it again on first TEC drive as a backstop. */
+            /* Power-up cooling is unconditional: the fan runs at 100 % from
+             * the first cycle of the precheck, whatever the ambient reading
+             * says - the reading only decides WHEN the precheck may pass.
+             * Protection-style immediate write: the soft ramp belongs to the
+             * TEC loop's normal fan control, and this demand must not wait
+             * for it. While the precheck is pending the TEC loop returns at
+             * its thermal gate before touching the fan, so nothing lowers
+             * this duty until the state machine leaves for POWER_ON_WAIT. */
             Fan_SetEnabled( 1u );
+            Fan_SetDutyPercentImmediate( 100u );
             break;
         case SDM845_TIMEOUT:
             ambient_mc = AHT20_Get_LastTempMilliCelsius();
@@ -269,19 +274,17 @@ static qSM_Status_t st_ThermalPrecheck_Cb( qSM_Handler_t h )
 
             if ( proceed != 0u ) {
                 s_boot.thermalReady = 1u;
-                /* Hand the fan to the TEC loop WITHOUT touching the duty.
-                 * This used to write 0 %, which on a cool boot left the fan
-                 * stopped; the TEC loop then only asks for its base airflow.
-                 * Fan_Init() has powered the rail and the pin already sits at
-                 * the NV_TEC_FAN_DUTY_BASE floor published by
-                 * TecControl_Init(), so the TEC loop simply takes over on its
-                 * next cycle. Fan.c also clamps every duty to that floor, so
-                 * nothing on this path can stop the fan anyway. */
+                /* Precheck passed (temperature is at/below the safe
+                 * threshold): drop the fan STRAIGHT to the base airflow - no
+                 * slow ramp-down from the precheck's 100 %. The duty floor
+                 * published by TecControl_Init() IS NV_TEC_FAN_DUTY_BASE, so
+                 * the floor getter is the base percentage. The TEC loop's
+                 * hot-side ramp (Fan_SetDutyPercent) takes over from this
+                 * value on its next cycle and only raises it when the hot
+                 * side is above the ramp start. */
+                Fan_SetDutyPercentImmediate( Fan_GetMinDutyPercent() );
                 h->NextState = &stPowerOnWait;
                 return qSM_STATUS_SIGNAL_HANDLED;
-            }
-            if ( s_boot.precheckCooling != 0u ) {
-                Fan_SetDutyPercent( 100u );   /* still hot: keep cooling */
             }
             break;
         default:
@@ -375,9 +378,12 @@ static qSM_Status_t st_BootCheck_Cb( qSM_Handler_t h )
             }
             return qSM_STATUS_SIGNAL_HANDLED;
         default:
-            /* Periodic poll: stage 1 (loader banner) takes priority over the
-             * 15 s timeout; stage 2 (login) is handled by STAGE2_WAIT. */
-            if ( Sdm845_Detect_IsStage1Seen() != 0u ) {
+            /* Periodic poll: stage 1 (loader banner OR the SoC's own
+             * SOM_BOOTED line - the same condition as the timeout branch)
+             * takes priority over the 15 s timeout; stage 2 (login) is
+             * handled by STAGE2_WAIT. */
+            if ( ( Sdm845_Detect_IsStage1Seen() != 0u ) ||
+                 ( LL_GPIO_IsInputPinSet( SOM_BOOTED_Port, SOM_BOOTED_Pin ) != 0u ) ) {
                 h->NextState = &stStage2Wait;
                 return qSM_STATUS_SIGNAL_HANDLED;
             }
@@ -595,10 +601,10 @@ static qSM_Status_t st_PmicSettle_Cb( qSM_Handler_t h )
  * owner - the TEC control loop - which keeps running in this state
  * (thermalReady stays latched) and ramps the fan from the hot-side
  * temperature. The previous "hold 100 %" write could not deliver what it
- * claimed: it goes through Fan_SetDutyPercent()'s 30 %/s slew limiter, so at
- * the 500 ms control period it moved the duty by only 15 %, and the next TEC
- * cycle pulled it straight back to the ramp value - a visible one-cycle blip
- * and nothing else. A protection path that really needs full airflow uses
+ * claimed: it went through Fan_SetDutyPercent()'s slew limiter (then 30 %/s,
+ * now 2 %/s), so at the 500 ms control period it moved the duty by a step
+ * and the next TEC cycle pulled it straight back to the ramp value - a
+ * visible one-cycle blip and nothing else. A protection path that really needs full airflow uses
  * tec_fan_force(); a terminal state that expects the loop to keep regulating
  * must simply stay out of the loop's way. */
 static qSM_Status_t st_StrapFail_Cb( qSM_Handler_t h )

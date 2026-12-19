@@ -74,7 +74,7 @@ def load_backup(path):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--bus', type=int, default=1)
+    p.add_argument('--bus', type=int, default=3)
     p.add_argument('--addr', type=lambda s: int(s, 0), default=0x50)
     sub = p.add_subparsers(dest='action')
     sub.add_parser('status', help='read current state and diagnostics')

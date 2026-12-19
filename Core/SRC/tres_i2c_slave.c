@@ -424,6 +424,17 @@ void I2C1_IRQHandler(void)
     /*--- master NACK at end of read -----------------------------------------*/
     if ( ( sr1 & I2C_SR1_AF ) != 0u ) {
         LL_I2C_ClearFlag_AF( I2C1 );
+        if ( s_tx != 0u ) {
+            /* The master NACKed the last byte: the TXE prefetch had already
+             * queued one byte past it and advanced the pointer one step too
+             * far. Take that advance back so the pointer rests on the next
+             * UNREAD byte (AT24C1024 semantics) - a host that reads again
+             * without rewriting the pointer continues where it stopped.
+             * In slave mode AF only ever comes from the master's NACK at the
+             * end of a read, and the TXE branch above runs first, so the
+             * prefetch undone here is always the one that just happened. */
+            s_regPtr--;
+        }
     }
 
     /*--- stop condition: reset the transaction context ----------------------*/
